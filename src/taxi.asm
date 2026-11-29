@@ -258,7 +258,7 @@ main_loop:
         RASTER RB_IDLE
 
         inc  word [fps_frames]
-        cmp  byte [key_state + SC_ESC], 0
+        cmp  byte [key_hit + SC_ESC], 0  ; latched: short taps count too
         je   main_loop
 
         call shutdown
