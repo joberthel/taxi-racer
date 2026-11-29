@@ -1,13 +1,17 @@
 ; =============================================================================
-;  TAXI RACER (DOS / NEC V30 / CGA mode 6)  --  viewport renderer & scrolling
+;  TAXI RACER (DOS / NEC V30 / CGA mode 6)  --  driving test
 ; -----------------------------------------------------------------------------
 ;  - .COM program, NASM:  nasm -f bin -I build/ -o TAXI.COM src/taxi.asm
 ;  - Screen: 448x176 viewport (left), static cockpit HUD (right + bottom)
 ;  - World: 64x64 metatiles of 4x4 base tiles (32x16 px) = 8192x4096 px
 ;  - Sliding tile cache: 480x192 px (15x12 tiles) 1 bpp ring buffer in its own
 ;    segment; only the tile column/row crossed by the camera is redrawn
-;  - Blit: cache -> VRAM in 2 passes (even/odd scanlines), REP MOVSW,
-;    horizontal ring wrap handled per line; camera x moves in 8 px steps
+;  - Taxi: 16 angles x 4 pre-shifts (2 px steps), AND mask + OR ink,
+;    composited into the tile cache (save-under), then blitted
+;  - Blit: full viewport (2 passes, REP MOVSW) when the camera moved,
+;    otherwise only the dirty rectangle around the old and new taxi
+;  - Physics at 30 Hz: 8.8 velocity, 16.16 position, byte heading, IMUL
+;    projection onto the heading, shift damping, axis-separated collision
 ;  - INT 08h: PIT channel 0 at 120 Hz, BIOS chaining at 18.2 Hz
 ;  - INT 09h: 128-byte key state array (00h/FFh) + press latch, E0/E1, XT ack
 ;  - ESC: clean exit (PIT, vectors, video mode, BDA keyboard state)
@@ -30,11 +34,12 @@ TILE_H          equ 16
 MAP_BLOCKS      equ 64
 WORLD_W         equ MAP_BLOCKS * 4 * TILE_W     ; 8192 px
 WORLD_H         equ MAP_BLOCKS * 4 * TILE_H     ; 4096 px
+ATTR_SOLID      equ 40h
 
 ; Viewport on screen
 VP_W            equ 448
 VP_H            equ 176
-VP_WB           equ VP_W / 8            ; 48 bytes per line
+VP_WB           equ VP_W / 8            ; 56 bytes per line
 VP_XB           equ 2                   ; byte column (even)
 VP_Y            equ 4                   ; first scanline (must be even)
 VP_VRAM         equ (VP_Y / 2) * 80 + VP_XB
@@ -42,10 +47,10 @@ VP_VRAM         equ (VP_Y / 2) * 80 + VP_XB
 ; Sliding tile cache (ring buffer in both directions)
 CACHE_TW        equ 15                  ; tiles (480 px)
 CACHE_TH        equ 12                  ; tiles (192 lines)
-CACHE_PITCH     equ CACHE_TW * TILE_W / 8               ; 56 bytes
-CACHE_LINES     equ CACHE_TH * TILE_H                   ; 176
-CACHE_BYTES     equ CACHE_PITCH * CACHE_LINES           ; 9856
-CACHE_TROW      equ CACHE_PITCH * TILE_H                ; 896 bytes per tile row
+CACHE_PITCH     equ CACHE_TW * TILE_W / 8               ; 60 bytes
+CACHE_LINES     equ CACHE_TH * TILE_H                   ; 192
+CACHE_BYTES     equ CACHE_PITCH * CACHE_LINES           ; 11520
+CACHE_TROW      equ CACHE_PITCH * TILE_H                ; bytes per tile row
 CACHE_PARAS     equ (CACHE_BYTES + 15) / 16
 %if CACHE_TW < VP_W / TILE_W + 1 || CACHE_TH < VP_H / TILE_H + 1
   %error "tile cache too small for the viewport"
@@ -54,37 +59,52 @@ CACHE_PARAS     equ (CACHE_BYTES + 15) / 16
   %error "cache dimensions must fit 8-bit DIV"
 %endif
 
-; Camera target (= world point at the viewport centre)
-TGT_MIN_X       equ VP_W / 2
-TGT_MAX_X       equ WORLD_W - VP_W / 2
-TGT_MIN_Y       equ VP_H / 2
-TGT_MAX_Y       equ WORLD_H - VP_H / 2
 CAM_MAX_X       equ WORLD_W - VP_W
 CAM_MAX_Y       equ WORLD_H - VP_H
 START_X         equ (30 * 4 + 2) * TILE_W   ; junction near the map centre
 START_Y         equ (30 * 4 + 2) * TILE_H
 
-; Snap camera: recentre once the target leaves the inner zone
-SNAP_MARGIN_X   equ 80
-SNAP_MARGIN_Y   equ 32
+; Snap camera: recentre (ahead of the taxi) once it leaves the inner zone
+SNAP_MARGIN_X   equ 40
+SNAP_MARGIN_Y   equ 16
+LEAD_X          equ 128                 ; camera lead in px at full heading
+LEAD_Y          equ 48                  ; ... and in lines
 
-; Speed per 120 Hz tick as 16.16 fixed point (x is ~2.5x faster to match
-; the wide pixels of 640x200), doubled while Shift is held
-SPD_X_INT       equ 2
-SPD_X_FRAC      equ 8000h               ; 2.5 px/tick = 300 px/s
-SPD_Y_INT       equ 1
-SPD_Y_FRAC      equ 0                   ; 1.0 px/tick = 120 px/s
+; Taxi sprite: raw 24x16, pre-shifted to 32 px (4 bytes) in 2 px steps.
+; Per frame and line: 4 keep bytes (AND), then 4 ink bytes (OR).
+SPR_W           equ 24
+SPR_H           equ 16
+SPR_BYTES       equ 4
+SPR_ANCHOR_X    equ 12                  ; sprite pixel at the taxi position
+SPR_ANCHOR_Y    equ 8
+SPR_FRAME       equ SPR_H * 2 * SPR_BYTES       ; 128 bytes
+SPR_ANGLES      equ 16
+SPR_SHIFTS      equ 4
+
+; Physics (one step = 4 ticks = 30 Hz). Velocities in 8.8 isotropic px
+; per step (1 unit = 1 horizontal pixel); screen y = iso y * ASPECT_Y / 256.
+PHYS_TICKS      equ 4
+MAX_STEPS       equ 8
+ASPECT_Y        equ 102                 ; pixels are ~2.5x taller than wide
+ACCEL           equ 40h                 ; terminal speed = ACCEL * 32 = 8 px/step
+REVERSE         equ 20h
+BRAKE           equ 0C0h
+STOP_EPS        equ 18h                 ; coasting below this -> stand still
+TURN_MAX        equ 6                   ; heading units (of 256) per step
+TURN_HB         equ 8                   ; ... with the handbrake
+SHAKE_MIN       equ 100h                ; impact speed for shake + crash count
+SHAKE_FRAMES    equ 2
+SHAKE_PX        equ 2
 
 FRAME_TICKS     equ 8                   ; frame limiter: 120 / 8 = 15 FPS
-MAX_CATCHUP     equ 30                  ; max. simulation ticks per frame
 
 ; Scancodes (set 1)
 SC_ESC          equ 01h
+SC_I            equ 17h
 SC_P            equ 19h
 SC_S            equ 1Fh
 SC_F            equ 21h
-SC_LSHIFT       equ 2Ah
-SC_RSHIFT       equ 36h
+SC_SPACE        equ 39h
 SC_HOME         equ 47h                 ; numpad 7: up-left
 SC_UP           equ 48h
 SC_PGUP         equ 49h                 ; numpad 9: up-right
@@ -175,11 +195,14 @@ start:
         mov  [cache_seg], ax
 
         call build_row_lut
+        call build_taxi_gfx
 
-        mov  word [tgt_x], START_X
-        mov  word [tgt_y], START_Y
+        mov  word [pos_x], START_X
+        mov  word [pos_y], START_Y
+        call get_heading
         mov  byte [vsync_shown], 0FFh  ; force first HUD draw
         mov  byte [modes_dirty], 1
+        mov  byte [force_full], 1
 
         ; --- Save video mode, set CGA mode 6 ---
         mov  ah, 0Fh
@@ -232,7 +255,7 @@ main_loop:
         mov  [t0_tick], ax
         mov  [t0_count], bx
         call update_cache
-        call marker_xor
+        call sprite_draw
         call elapsed_tenths
         cmp  ax, [cache_peak]
         jbe  .nopeak
@@ -246,12 +269,12 @@ main_loop:
         call read_timer
         mov  [t0_tick], ax
         mov  [t0_count], bx
-        call blit_viewport
+        call blit_frame
         call elapsed_tenths
         mov  [blit_time], ax
         RASTER RB_IDLE
 
-        call marker_xor                 ; remove marker from the cache
+        call sprite_restore             ; clean background for the next frame
 
         RASTER RB_HUD
         call update_hud
@@ -530,7 +553,7 @@ wait_vsync:
         ret
 
 ; =============================================================================
-;  Input & camera
+;  Input
 ; =============================================================================
 
 ; Toggle on a latched key press: %1 = scancode, %2 = flag byte
@@ -547,7 +570,12 @@ wait_vsync:
 handle_toggles:
         TOGGLE SC_S, snap_mode
         TOGGLE SC_F, cap_off
-        mov  bl, [raster_on]
+        mov  bl, [inv_mode]
+        TOGGLE SC_I, inv_mode
+        cmp  bl, [inv_mode]
+        je   .i
+        call invert_gfx
+.i:     mov  bl, [raster_on]
         TOGGLE SC_P, raster_on
         cmp  bl, [raster_on]
         je   .r
@@ -564,106 +592,413 @@ handle_toggles:
         and  al, 1
 %endmacro
 
-; Move the camera target by the elapsed 120 Hz ticks
-simulate:
-        mov  ax, [tick_lo]
-        mov  cx, ax
-        sub  cx, [sim_tick]
-        mov  [sim_tick], ax
-        cmp  cx, MAX_CATCHUP
-        jbe  .n
-        mov  cx, MAX_CATCHUP
-.n:     mov  al, [key_state + SC_LSHIFT]
-        or   al, [key_state + SC_RSHIFT]
-        jz   .slow
-        shl  cx, 1
-.slow:  test cx, cx                     ; (8086: no near Jcc)
-        jnz  .move
-        ret
-.move:
+read_input:
+        ANYKEY SC_UP, SC_HOME, SC_PGUP
+        mov  [in_gas], al
+        ANYKEY SC_DOWN, SC_END, SC_PGDN
+        mov  [in_brake], al
         ANYKEY SC_RIGHT, SC_PGUP, SC_PGDN
         mov  bl, al
         ANYKEY SC_LEFT, SC_HOME, SC_END
-        sub  bl, al                     ; BL = -1 / 0 / +1
-        ANYKEY SC_DOWN, SC_END, SC_PGDN
-        mov  bh, al
-        ANYKEY SC_UP, SC_HOME, SC_PGUP
-        sub  bh, al                     ; BH = -1 / 0 / +1
+        sub  bl, al
+        mov  [in_steer], bl             ; -1 / 0 / +1
+        mov  al, [key_state + SC_SPACE]
+        and  al, 1
+        mov  [in_hbrake], al
+        ret
 
-.step:  test bl, bl
-        jz   .y
-        js   .left
-        add  word [tgt_xf], SPD_X_FRAC
-        adc  word [tgt_x], SPD_X_INT
-        jmp  .y
-.left:  sub  word [tgt_xf], SPD_X_FRAC
-        sbb  word [tgt_x], SPD_X_INT
-.y:     test bh, bh
-        jz   .next
-        js   .up
-        add  word [tgt_yf], SPD_Y_FRAC
-        adc  word [tgt_y], SPD_Y_INT
-        jmp  .next
-.up:    sub  word [tgt_yf], SPD_Y_FRAC
-        sbb  word [tgt_y], SPD_Y_INT
-.next:  loop .step
-
-        ; clamp to the world (target never gets near 0, so unsigned is fine)
-        mov  ax, [tgt_x]
-        cmp  ax, TGT_MIN_X
-        jae  .x1
-        mov  ax, TGT_MIN_X
-        mov  word [tgt_xf], 0
-.x1:    cmp  ax, TGT_MAX_X
-        jbe  .x2
-        mov  ax, TGT_MAX_X
-        mov  word [tgt_xf], 0
-.x2:    mov  [tgt_x], ax
-        mov  ax, [tgt_y]
-        cmp  ax, TGT_MIN_Y
-        jae  .y1
-        mov  ax, TGT_MIN_Y
-        mov  word [tgt_yf], 0
-.y1:    cmp  ax, TGT_MAX_Y
-        jbe  .y2
-        mov  ax, TGT_MAX_Y
-        mov  word [tgt_yf], 0
-.y2:    mov  [tgt_y], ax
+; Run one physics step per elapsed 4 ticks (30 Hz)
+simulate:
+        call read_input
+        mov  ax, [tick_lo]
+        sub  ax, [sim_tick]
+        mov  cl, 2
+        shr  ax, cl                     ; whole steps
+        jz   .done
+        mov  cx, ax
+        shl  ax, 1
+        shl  ax, 1
+        add  [sim_tick], ax
+        cmp  cx, MAX_STEPS
+        jbe  .l
+        mov  cx, MAX_STEPS
+.l:     push cx
+        call phys_step
+        pop  cx
+        loop .l
 .done:  ret
 
-; Camera (viewport top-left) from target. Smooth: follow every frame.
-; Snap: keep still until the target leaves the inner zone, then recentre.
+; =============================================================================
+;  Driving physics
+; -----------------------------------------------------------------------------
+;  f = (cos, sin) of theta, scaled by 127. Velocity is projected onto the
+;  heading (v_fwd) and its normal (v_lat); the damped changes are rotated
+;  back and added to (vx, vy), so the 127/128 table scale only affects the
+;  size of the corrections, never the velocity itself.
+; =============================================================================
+
+; theta -> fx, fy
+get_heading:
+        mov  bl, [theta]
+        xor  bh, bh
+        mov  al, [sin_table + bx]
+        cbw
+        mov  [fy], ax
+        add  bl, 64
+        mov  al, [sin_table + bx]
+        cbw
+        mov  [fx], ax
+        ret
+
+; DX:AX >> 7 -> AX (result must fit 16 bits)
+shr7:
+        shl  ax, 1
+        rcl  dx, 1
+        mov  al, ah
+        mov  ah, dl
+        ret
+
+; v_fwd = (vx*fx + vy*fy) >> 7,  v_lat = (vy*fx - vx*fy) >> 7
+project:
+        mov  ax, [vx]
+        imul word [fx]
+        mov  bx, ax
+        mov  cx, dx
+        mov  ax, [vy]
+        imul word [fy]
+        add  ax, bx
+        adc  dx, cx
+        call shr7
+        mov  [v_fwd], ax
+        mov  ax, [vy]
+        imul word [fx]
+        mov  bx, ax
+        mov  cx, dx
+        mov  ax, [vx]
+        imul word [fy]
+        sub  bx, ax
+        sbb  cx, dx
+        mov  ax, bx
+        mov  dx, cx
+        call shr7
+        mov  [v_lat], ax
+        ret
+
+; AX = |AX|
+abs_ax:
+        test ax, ax
+        jns  .p
+        neg  ax
+.p:     ret
+
+phys_step:
+        call get_heading
+        call project
+
+        ; --- steering: turn rate grows with speed, inverted when reversing ---
+        mov  cl, [in_steer]
+        test cl, cl
+        jz   .gas
+        mov  ax, [v_fwd]
+        mov  bh, ah                     ; sign of v_fwd
+        call abs_ax
+        shl  ax, 1
+        mov  al, ah
+        xor  ah, ah                     ; AX = |v_fwd| >> 7
+        mov  dl, TURN_MAX
+        cmp  byte [in_hbrake], 0
+        je   .t1
+        mov  dl, TURN_HB
+.t1:    cmp  al, dl
+        jbe  .t2
+        mov  al, dl
+.t2:    test al, al
+        jz   .gas
+        test bh, bh
+        jns  .t3
+        neg  cl
+.t3:    test cl, cl
+        jns  .t4
+        neg  al
+.t4:    add  al, [theta]
+        call try_rotate
+        call get_heading
+        call project                    ; heading changed: lateral slip appears
+
+        ; --- longitudinal: gas / brake / reverse / coast ---
+.gas:   mov  bx, [v_fwd]
+        cmp  byte [in_gas], 0
+        je   .nogas
+        mov  ax, ACCEL
+        jmp  .drag
+.nogas: cmp  byte [in_brake], 0
+        je   .coast
+        mov  ax, -REVERSE
+        test bx, bx
+        jle  .drag
+        mov  ax, BRAKE                  ; brake, but not past standstill
+        cmp  ax, bx
+        jbe  .b1
+        mov  ax, bx
+.b1:    neg  ax
+        jmp  .drag
+.coast: mov  ax, bx
+        call abs_ax
+        cmp  ax, STOP_EPS
+        jae  .c1
+        mov  ax, [v_lat]
+        call abs_ax
+        cmp  ax, STOP_EPS
+        jae  .c1
+        xor  ax, ax                     ; rolled out: stand still
+        mov  [vx], ax
+        mov  [vy], ax
+        jmp  .move
+.c1:    xor  ax, ax
+.drag:  mov  dx, bx                     ; drag: v_fwd >> 5
+        mov  cl, 5
+        sar  dx, cl
+        sub  ax, dx
+        cmp  byte [in_hbrake], 0
+        je   .d1
+        mov  dx, bx                     ; handbrake also slows: v_fwd >> 4
+        mov  cl, 4
+        sar  dx, cl
+        sub  ax, dx
+.d1:    mov  [d_fwd], ax
+
+        ; --- lateral grip: v_lat >> 1, handbrake (drift) v_lat >> 3 ---
+        mov  ax, [v_lat]
+        sar  ax, 1
+        cmp  byte [in_hbrake], 0
+        je   .d2
+        sar  ax, 1
+        sar  ax, 1
+.d2:    neg  ax
+        mov  [d_lat], ax
+
+        ; --- rotate the change back: dv = d_fwd * f + d_lat * n ---
+        mov  ax, [d_fwd]
+        imul word [fx]
+        mov  bx, ax
+        mov  cx, dx
+        mov  ax, [d_lat]
+        imul word [fy]
+        sub  bx, ax
+        sbb  cx, dx
+        mov  ax, bx
+        mov  dx, cx
+        call shr7
+        add  [vx], ax
+        mov  ax, [d_fwd]
+        imul word [fy]
+        mov  bx, ax
+        mov  cx, dx
+        mov  ax, [d_lat]
+        imul word [fx]
+        add  ax, bx
+        adc  dx, cx
+        call shr7
+        add  [vy], ax
+.move:  jmp  move_taxi
+
+; AL = new theta. Accept it if the hitbox of the new sprite angle fits at
+; the current position or one nudged by a few pixels; otherwise keep the
+; old heading (so the taxi can never rotate into a wall).
+try_rotate:
+        mov  [rot_theta], al
+        add  al, 8
+        mov  cl, 4
+        shr  al, cl                     ; sprite index = (theta + 8) >> 4
+        cmp  al, [spr_idx]
+        je   .accept
+        mov  bl, al
+        mov  si, nudges
+        mov  cx, NUM_NUDGES
+.n:     lodsb
+        cbw
+        add  ax, [pos_x]
+        mov  di, ax
+        lodsb
+        cbw
+        add  ax, [pos_y]
+        mov  dx, ax
+        mov  ax, di
+        call col_test
+        jnc  .found
+        loop .n
+        ret                             ; blocked: heading unchanged
+.found: mov  [pos_x], ax
+        mov  [pos_y], dx
+        mov  [spr_idx], bl
+.accept:
+        mov  al, [rot_theta]
+        mov  [theta], al
+        ret
+
+; AX = velocity component of an axis that hit a wall -> AX = bounced
+bounce:
+        push ax
+        call abs_ax
+        cmp  ax, SHAKE_MIN
+        pop  ax
+        jb   .soft
+        mov  byte [shake], SHAKE_FRAMES
+        inc  word [crashes]
+.soft:  sar  ax, 1
+        neg  ax
+        ret
+
+; Integrate the position, one axis at a time; a blocked axis bounces
+; (v = -v/2) while the other one keeps sliding along the wall.
+move_taxi:
+        mov  ax, [vx]
+        mov  bh, al                     ; BX = fraction part << 8
+        xor  bl, bl
+        mov  al, ah
+        cbw                             ; AX = integer part
+        mov  cx, [pos_xf]
+        add  cx, bx
+        adc  ax, [pos_x]
+        mov  dx, [pos_y]
+        mov  bl, [spr_idx]
+        call col_test
+        jc   .hitx
+        mov  [pos_x], ax
+        mov  [pos_xf], cx
+        jmp  .y
+.hitx:  mov  ax, [vx]
+        call bounce
+        mov  [vx], ax
+
+.y:     mov  ax, [vy]                   ; screen y = vy * ASPECT_Y / 256
+        mov  cx, ASPECT_Y
+        imul cx
+        mov  bh, ah                     ; DX:AX >> 8: fraction = AH,
+        xor  bl, bl
+        mov  al, dl                     ; integer part = DL
+        cbw
+        mov  cx, [pos_yf]
+        add  cx, bx
+        adc  ax, [pos_y]
+        mov  dx, ax
+        mov  ax, [pos_x]
+        mov  bl, [spr_idx]
+        call col_test
+        jc   .hity
+        mov  [pos_y], dx
+        mov  [pos_yf], cx
+        ret
+.hity:  mov  ax, [vy]
+        call bounce
+        mov  [vy], ax
+        ret
+
+; =============================================================================
+;  Camera
+; =============================================================================
+
+; AX = signed value -> clamped to 0..CX
+clamp:
+        test ax, ax
+        jns  .p
+        xor  ax, ax
+        ret
+.p:     cmp  ax, cx
+        jbe  .r
+        mov  ax, cx
+.r:     ret
+
+; AX = desired centre x -> AX = camera x (byte-aligned, clamped)
+cam_from_x:
+        sub  ax, VP_W / 2
+        and  ax, 0FFF8h
+        mov  cx, CAM_MAX_X
+        jmp  clamp
+
+; AX = desired centre y -> AX = camera y (clamped)
+cam_from_y:
+        sub  ax, VP_H / 2
+        mov  cx, CAM_MAX_Y
+        jmp  clamp
+
+; The camera looks ahead of the taxi along its heading (behind it while
+; reversing). Smooth: the lead eases in, the camera follows every frame.
+; Snap: the background stays still until the taxi leaves the inner zone,
+; then the camera jumps so the taxi sits behind the centre again.
 update_camera:
-        cmp  byte [snap_mode], 0
-        je   .cx
-        mov  ax, [tgt_x]
-        sub  ax, [cam_x]
+        mov  ax, [fx]
+        mov  cx, LEAD_X
+        imul cx
+        call shr7
+        mov  bx, ax                     ; BX = lead x
+        mov  ax, [fy]
+        mov  cx, LEAD_Y
+        imul cx
+        call shr7                       ; AX = lead y
+        cmp  word [v_fwd], 0
+        jge  .fw
+        neg  ax
+        neg  bx
+.fw:    cmp  byte [snap_mode], 0
+        jne  .snap
+
+        sub  bx, [lead_x]               ; smooth: lead += (want - lead) / 8
+        mov  cl, 3
+        sar  bx, cl
+        add  [lead_x], bx
+        sub  ax, [lead_y]
+        sar  ax, cl
+        add  [lead_y], ax
+        mov  ax, [pos_x]
+        add  ax, [lead_x]
+        call cam_from_x
+        mov  [cam_bx], ax
+        mov  ax, [pos_y]
+        add  ax, [lead_y]
+        call cam_from_y
+        mov  [cam_by], ax
+        jmp  .shake
+
+.snap:  mov  [lead_x], bx
+        mov  [lead_y], ax
+        mov  ax, [pos_x]
+        sub  ax, [cam_bx]
         cmp  ax, SNAP_MARGIN_X
-        jl   .cx
+        jl   .sx
         cmp  ax, VP_W - SNAP_MARGIN_X
         jle  .y
-.cx:    mov  ax, [tgt_x]
-        sub  ax, VP_W / 2
-        and  ax, 0FFF8h                 ; byte-aligned scrolling
-        cmp  ax, CAM_MAX_X              ; (tgt >= VP_W/2, never negative)
-        jbe  .sx
-        mov  ax, CAM_MAX_X
-.sx:    mov  [cam_x], ax
-.y:     cmp  byte [snap_mode], 0
-        je   .cy
-        mov  ax, [tgt_y]
-        sub  ax, [cam_y]
+.sx:    mov  ax, [pos_x]
+        add  ax, [lead_x]
+        call cam_from_x
+        mov  [cam_bx], ax
+.y:     mov  ax, [pos_y]
+        sub  ax, [cam_by]
         cmp  ax, SNAP_MARGIN_Y
-        jl   .cy
+        jl   .sy
         cmp  ax, VP_H - SNAP_MARGIN_Y
-        jle  .done
-.cy:    mov  ax, [tgt_y]
-        sub  ax, VP_H / 2
-        cmp  ax, CAM_MAX_Y
-        jbe  .sy
-        mov  ax, CAM_MAX_Y
-.sy:    mov  [cam_y], ax
-.done:  ret
+        jle  .shake
+.sy:    mov  ax, [pos_y]
+        add  ax, [lead_y]
+        call cam_from_y
+        mov  [cam_by], ax
+
+        ; --- crash shake: +2 / -2 lines for two frames ---
+.shake: mov  ax, [cam_bx]
+        mov  [cam_x], ax
+        mov  ax, [cam_by]
+        cmp  byte [shake], 0
+        je   .ns
+        dec  byte [shake]
+        mov  dx, SHAKE_PX
+        test byte [shake], 1
+        jnz  .s1
+        neg  dx
+.s1:    add  ax, dx
+        mov  cx, CAM_MAX_Y
+        call clamp
+.ns:    mov  [cam_y], ax
+        ret
 
 ; =============================================================================
 ;  Sliding tile cache
@@ -818,10 +1153,9 @@ draw_row:
 .wrap:  xor  ax, ax
         jmp  .w
 
-; Copy base tile of world tile (CX = tx, DX = ty) to ES:DI.
-; Coordinates outside the map wrap around (never visible).
-; Preserves CX, DX, BP; clobbers AX, BX, SI, DI.
-draw_tile:
+; CX = tx, DX = ty -> BX = base tile index. Coordinates outside the map wrap
+; around. Preserves CX, DX; clobbers AX.
+base_tile:
         mov  bx, dx
         and  bx, 00FCh                  ; (ty & 255) & ~3
         shl  bx, 1
@@ -844,7 +1178,15 @@ draw_tile:
         mov  ax, cx
         and  ax, 3
         add  bx, ax
-        mov  al, [metatiles + bx]       ; base tile index
+        mov  bl, [metatiles + bx]
+        xor  bh, bh
+        ret
+
+; Copy base tile of world tile (CX = tx, DX = ty) to ES:DI.
+; Preserves CX, DX, BP; clobbers AX, BX, SI, DI.
+draw_tile:
+        call base_tile
+        mov  al, bl
         mov  ah, 64
         mul  ah
         add  ax, tile_gfx
@@ -856,68 +1198,405 @@ draw_tile:
 %endrep
         ret
 
-; XOR a 16x8 crosshair at the camera target into the cache (snap mode only).
-; Calling it twice restores the cache.
-marker_xor:
-        cmp  byte [snap_mode], 0
-        jne  .go
+; =============================================================================
+;  Collision
+; =============================================================================
+
+; CX = x, DX = y (world px, inside the world) -> NZ if the tile is solid.
+; Preserves CX, DX; clobbers AX, BX.
+solid_at:
+        push cx
+        push dx
+        mov  ax, cx
+        mov  cl, 5
+        shr  ax, cl
+        mov  bx, dx
+        mov  cl, 4
+        shr  bx, cl
+        mov  cx, ax
+        mov  dx, bx
+        call base_tile
+        test byte [tile_attr + bx], ATTR_SOLID
+        pop  dx
+        pop  cx
         ret
-.go:    mov  es, [cache_seg]
-        mov  ax, [tgt_x]
-        sub  ax, 8
-        mov  bl, al
-        and  bl, 7
-        mov  [mk_shift], bl
+
+; AX = x, DX = y, BL = sprite angle -> CF = 1 if the taxi body would touch
+; a building or the sprite would leave the world. The body box is smaller
+; than a tile in both directions, so testing its 4 corners is enough.
+; Preserves all registers.
+col_test:
+        PUSHALL
+        sub  ax, SPR_ANCHOR_X
+        and  al, 0FEh                   ; same 2 px rounding as the sprite
+        cmp  ax, WORLD_W - SPR_BYTES * 8
+        ja   .blocked                   ; (unsigned: also catches < 0)
+        sub  dx, SPR_ANCHOR_Y
+        cmp  dx, WORLD_H - SPR_H
+        ja   .blocked
+        xor  bh, bh
+        shl  bx, 1
+        shl  bx, 1
+        lea  si, [taxi_box + bx]
+        xor  bh, bh
+        mov  bl, [si]
+        add  bx, ax
+        mov  [ct_l], bx
+        xor  bh, bh
+        mov  bl, [si + 1]
+        add  bx, ax
+        mov  [ct_r], bx
+        xor  bh, bh
+        mov  bl, [si + 2]
+        add  bx, dx
+        mov  [ct_t], bx
+        xor  bh, bh
+        mov  bl, [si + 3]
+        add  bx, dx
+        mov  [ct_b], bx
+        mov  cx, [ct_l]
+        mov  dx, [ct_t]
+        call solid_at
+        jnz  .blocked
+        mov  cx, [ct_r]
+        call solid_at
+        jnz  .blocked
+        mov  dx, [ct_b]
+        call solid_at
+        jnz  .blocked
+        mov  cx, [ct_l]
+        call solid_at
+        jnz  .blocked
+        POPALL
+        clc
+        ret
+.blocked:
+        POPALL
+        stc
+        ret
+
+; =============================================================================
+;  Taxi sprite
+; =============================================================================
+
+; Pre-shift the 16 raw angles by 0/2/4/6 px into taxi_gfx (ES = DS).
+build_taxi_gfx:
+        mov  di, taxi_gfx
+        xor  bp, bp                     ; raw offset of the angle
+.ang:   xor  cl, cl                     ; CL = shift in px
+.shf:   mov  bx, bp
+        mov  byte [bt_lines], SPR_H
+.line:  lea  si, [taxi_mask + bx]
+        call load_shift
+        not  dx                         ; keep = NOT mask
+        not  ax
+        call store4
+        lea  si, [taxi_ink + bx]
+        call load_shift
+        call store4
+        add  bx, 3
+        dec  byte [bt_lines]
+        jnz  .line
+        add  cl, 2
+        cmp  cl, 2 * SPR_SHIFTS
+        jb   .shf
+        add  bp, SPR_H * 3
+        cmp  bp, SPR_ANGLES * SPR_H * 3
+        jb   .ang
+        ret
+
+; [SI] = 3 bytes, CL = shift -> DH DL AH AL = bytes shifted right by CL
+load_shift:
+        mov  dh, [si]
+        mov  dl, [si + 1]
+        mov  ah, [si + 2]
+        xor  al, al
+        mov  ch, cl
+.l:     test ch, ch
+        jz   .d
+        shr  dx, 1
+        rcr  ax, 1
+        dec  ch
+        jmp  .l
+.d:     ret
+
+store4:
+        mov  [di], dh
+        mov  [di + 1], dl
+        mov  [di + 2], ah
+        mov  [di + 3], al
+        add  di, 4
+        ret
+
+; Swap the LCD polarity of tiles and taxi (key I). Inverted taxi: inside the
+; mask the ink becomes NOT ink, so ink' = NOT keep AND NOT ink (involution,
+; because ink is a subset of the mask). Forces a full cache redraw.
+invert_gfx:
+        mov  si, tile_gfx
+        mov  cx, NUM_TILES * 64 / 2
+.t:     not  word [si]
+        add  si, 2
+        loop .t
+        mov  si, taxi_gfx
+        mov  cx, SPR_ANGLES * SPR_SHIFTS * SPR_H
+.s:     mov  ax, [si]
+        mov  dx, [si + 2]
+        not  ax
+        not  dx
+        mov  bx, [si + 4]
+        not  bx
+        and  bx, ax
+        mov  [si + 4], bx
+        mov  bx, [si + 6]
+        not  bx
+        and  bx, dx
+        mov  [si + 6], bx
+        add  si, 2 * SPR_BYTES
+        loop .s
+        mov  byte [cache_valid], 0
+        mov  byte [force_full], 1
+        ret
+
+; Composite the taxi into the tile cache, saving the bytes underneath.
+; Skipped (spr_vis = 0) unless the whole sprite lies inside the viewport.
+sprite_draw:
+        mov  byte [spr_vis], 0
+        mov  ax, [pos_x]
+        sub  ax, SPR_ANCHOR_X
+        and  al, 0FEh
+        mov  [spr_sx], ax
         mov  cl, 3
         shr  ax, cl
-        mov  cl, CACHE_PITCH
-        div  cl                         ; AH = byte column in the ring
-        mov  al, ah
-        xor  ah, ah
-        mov  [mk_col], ax
-        inc  ax
-        cmp  ax, CACHE_PITCH
-        jb   .c1
-        xor  ax, ax
-.c1:    mov  [mk_col + 2], ax
-        inc  ax
-        cmp  ax, CACHE_PITCH
-        jb   .c2
-        xor  ax, ax
-.c2:    mov  [mk_col + 4], ax
-        mov  ax, [tgt_y]
-        sub  ax, 4
-        mov  cl, CACHE_LINES
-        div  cl                         ; AH = line in the ring
+        mov  bx, ax                     ; BX = world byte column
+        mov  dx, [cam_x]
+        shr  dx, cl
+        sub  ax, dx
+        cmp  ax, VP_WB - SPR_BYTES
+        jbe  .inx
+.out:   ret
+.inx:   mov  [spr_vbx], ax
+        mov  ax, [pos_y]
+        sub  ax, SPR_ANCHOR_Y
+        mov  dx, ax
+        sub  dx, [cam_y]
+        cmp  dx, VP_H - SPR_H
+        ja   .out
+        mov  [spr_vy], dx
+
+        mov  cl, CACHE_LINES            ; ring line -> byte offset
+        div  cl
         mov  al, ah
         xor  ah, ah
         mov  cx, CACHE_PITCH
         mul  cx
-        mov  di, ax
-        mov  si, marker_pat
-        mov  bp, 8
-.line:  lodsw                           ; AL = left byte, AH = right byte
-        xor  dl, dl
-        mov  cl, [mk_shift]
-.sh:    test cl, cl
-        jz   .put
-        shr  al, 1                      ; 24-bit shift [AL AH DL] >> 1
-        rcr  ah, 1
-        rcr  dl, 1
-        dec  cl
-        jmp  .sh
-.put:   mov  bx, [mk_col]
-        xor  [es:di + bx], al
-        mov  bx, [mk_col + 2]
-        xor  [es:di + bx], ah
-        mov  bx, [mk_col + 4]
-        xor  [es:di + bx], dl
+        mov  [spr_di], ax
+        mov  ax, bx                     ; ring columns of the 4 bytes
+        mov  cl, CACHE_PITCH
+        div  cl
+        mov  al, ah
+        xor  ah, ah
+        mov  di, spr_col
+        mov  cx, SPR_BYTES
+.c:     mov  [di], ax
+        add  di, 2
+        inc  ax
+        cmp  ax, CACHE_PITCH
+        jb   .c1
+        xor  ax, ax
+.c1:    loop .c
+
+        mov  al, [spr_idx]              ; frame = (angle * 4 + shift) * 128
+        mov  ah, SPR_SHIFTS
+        mul  ah
+        mov  dx, [spr_sx]
+        and  dx, 6
+        shr  dx, 1
+        add  ax, dx
+        mov  cl, 7
+        shl  ax, cl
+        add  ax, taxi_gfx
+        mov  si, ax
+
+        mov  byte [spr_vis], 1
+        mov  es, [cache_seg]
+        mov  di, [spr_di]
+        mov  bp, spr_save
+        mov  dx, SPR_H
+.line:
+%assign k 0
+%rep SPR_BYTES
+        mov  bx, [spr_col + 2 * k]
+        mov  al, [es:di + bx]
+        mov  [bp + k], al
+        and  al, [si + k]
+        or   al, [si + SPR_BYTES + k]
+        mov  [es:di + bx], al
+%assign k k + 1
+%endrep
+        add  si, 2 * SPR_BYTES
+        add  bp, SPR_BYTES
         add  di, CACHE_PITCH
         cmp  di, CACHE_BYTES
         jb   .nw
         sub  di, CACHE_BYTES
-.nw:    dec  bp
+.nw:    dec  dx
         jnz  .line
+        ret
+
+; Put the saved background back into the cache
+sprite_restore:
+        cmp  byte [spr_vis], 0
+        jne  .go
+        ret
+.go:    mov  es, [cache_seg]
+        mov  di, [spr_di]
+        mov  si, spr_save
+        mov  dx, SPR_H
+.line:
+%assign k 0
+%rep SPR_BYTES
+        mov  bx, [spr_col + 2 * k]
+        lodsb
+        mov  [es:di + bx], al
+%assign k k + 1
+%endrep
+        add  di, CACHE_PITCH
+        cmp  di, CACHE_BYTES
+        jb   .nw
+        sub  di, CACHE_BYTES
+.nw:    dec  dx
+        jnz  .line
+        ret
+
+; =============================================================================
+;  Frame blit: full viewport if the camera moved, else the dirty rectangle
+;  covering the taxi's previous and current position
+; =============================================================================
+blit_frame:
+        mov  ax, [cam_x]
+        cmp  ax, [last_cam_x]
+        jne  .full
+        mov  ax, [cam_y]
+        cmp  ax, [last_cam_y]
+        jne  .full
+        cmp  byte [force_full], 0
+        jne  .full
+
+        mov  ax, [spr_vbx]
+        mov  dx, [spr_vy]
+        cmp  byte [spr_vis], 0
+        jne  .cur
+        cmp  byte [prev_vis], 0
+        je   .store                     ; nothing on screen to update
+        mov  ax, [prev_vbx]             ; taxi gone: erase the old one
+        mov  dx, [prev_vy]
+        jmp  .union
+.cur:   cmp  byte [prev_vis], 0
+        jne  .union
+        mov  [prev_vbx], ax
+        mov  [prev_vy], dx
+.union: mov  cx, [prev_vbx]
+        mov  bx, ax
+        cmp  ax, cx
+        jle  .x1
+        mov  ax, cx                     ; AX = left
+.x1:    cmp  bx, cx
+        jge  .x2
+        mov  bx, cx                     ; BX = right
+.x2:    sub  bx, ax
+        add  bx, SPR_BYTES
+        mov  cx, bx                     ; CX = width in bytes
+        mov  si, [prev_vy]
+        mov  bx, dx
+        cmp  dx, si
+        jle  .y1
+        mov  dx, si                     ; DX = top
+.y1:    cmp  bx, si
+        jge  .y2
+        mov  bx, si
+.y2:    sub  bx, dx
+        add  bx, SPR_H                  ; BX = height
+        call blit_rect
+        jmp  .store
+
+.full:  mov  ax, [cam_x]
+        mov  [last_cam_x], ax
+        mov  ax, [cam_y]
+        mov  [last_cam_y], ax
+        mov  byte [force_full], 0
+        call blit_viewport
+
+.store: mov  al, [spr_vis]
+        mov  [prev_vis], al
+        mov  ax, [spr_vbx]
+        mov  [prev_vbx], ax
+        mov  ax, [spr_vy]
+        mov  [prev_vy], ax
+        ret
+
+; Copy a viewport rectangle from the cache ring to VRAM.
+; AX = byte column, DX = line (viewport coordinates), CX = width in bytes,
+; BX = height in lines. The rectangle must lie inside the viewport.
+blit_rect:
+        mov  [br_h], bx
+        mov  bp, dx
+        add  bp, VP_Y
+        shl  bp, 1
+        add  bp, row_lut                ; BP -> row_lut entry of the first line
+        mov  si, ax
+        add  ax, VP_XB
+        mov  [br_dst], ax
+        push cx
+        mov  ax, [cam_x]                ; source column = (cam_x/8 + col) mod 60
+        mov  cl, 3
+        shr  ax, cl
+        add  ax, si
+        mov  cl, CACHE_PITCH
+        div  cl
+        mov  al, ah
+        xor  ah, ah
+        mov  [br_col0], ax
+        pop  cx
+        mov  bx, CACHE_PITCH
+        sub  bx, ax                     ; bytes up to the ring edge
+        cmp  bx, cx
+        jbe  .s
+        mov  bx, cx
+.s:     mov  [br_n1], bx
+        sub  cx, bx
+        mov  [br_n2], cx
+        mov  ax, [cam_y]                ; source line = (cam_y + line) mod 192
+        add  ax, dx
+        mov  cl, CACHE_LINES
+        div  cl
+        mov  al, ah
+        xor  ah, ah
+        mov  cx, CACHE_PITCH
+        mul  cx
+        mov  bx, ax                     ; BX = line offset in the cache
+
+        push ds
+        mov  ax, VRAM_SEG
+        mov  es, ax
+        mov  dx, [br_h]
+        mov  ds, [cache_seg]
+.l:     mov  di, [cs:bp]
+        add  di, [cs:br_dst]
+        mov  si, bx
+        add  si, [cs:br_col0]
+        mov  cx, [cs:br_n1]
+        rep  movsb
+        mov  si, bx
+        mov  cx, [cs:br_n2]
+        rep  movsb
+        add  bp, 2
+        add  bx, CACHE_PITCH
+        cmp  bx, CACHE_BYTES
+        jb   .nw
+        xor  bx, bx
+.nw:    dec  dx
+        jnz  .l
+        pop  ds
         ret
 
 ; =============================================================================
@@ -1200,6 +1879,17 @@ print_field:
 ; =============================================================================
 ;  HUD update (dirty fields only)
 ; =============================================================================
+
+; SI = string for a mode flag: str_on if AL != 0, else str_off
+%macro ONOFF 2                          ; flag, row
+        mov  dx, AT(%2, HUD_VAL)
+        mov  si, str_off
+        cmp  byte [%1], 0
+        je   %%o
+        mov  si, str_on
+%%o:    call print_at
+%endmacro
+
 update_hud:
         mov  ax, VRAM_SEG
         mov  es, ax
@@ -1207,14 +1897,29 @@ update_hud:
         mov  ax, [tick_lo]
         mov  si, fld_ticks
         call print_field
-        mov  ax, [cam_x]
-        mov  si, fld_cam_x
+        mov  ax, [pos_x]
+        mov  si, fld_pos_x
         call print_field
-        mov  ax, [cam_y]
-        mov  si, fld_cam_y
+        mov  ax, [pos_y]
+        mov  si, fld_pos_y
         call print_field
         mov  ax, [frame_ticks]
         mov  si, fld_frame
+        call print_field
+        mov  ax, [v_fwd]                ; px/s = |v_fwd| * 30 / 256
+        call abs_ax
+        mov  cx, 30
+        mul  cx
+        mov  al, ah
+        mov  ah, dl
+        mov  si, fld_speed
+        call print_field
+        mov  al, [theta]
+        xor  ah, ah
+        mov  si, fld_angle
+        call print_field
+        mov  ax, [crashes]
+        mov  si, fld_crash
         call print_field
 
         ; once per second: FPS, blit time, cache peak
@@ -1247,30 +1952,26 @@ update_hud:
         test al, al
         jnz  .vs1
         mov  si, str_timeout
-.vs1:   mov  dx, AT(11, HUD_VAL)
+.vs1:   mov  dx, AT(13, HUD_VAL)
         call print_at
 
 .modes: cmp  byte [modes_dirty], 0
         je   .done
         mov  byte [modes_dirty], 0
-        mov  dx, AT(13, HUD_VAL)
+        mov  dx, AT(14, HUD_VAL)
         mov  si, str_smooth
         cmp  byte [snap_mode], 0
         je   .m1
         mov  si, str_snap
 .m1:    call print_at
-        mov  dx, AT(14, HUD_VAL)
+        mov  dx, AT(15, HUD_VAL)
         mov  si, str_cap
         cmp  byte [cap_off], 0
         je   .m2
         mov  si, str_off
 .m2:    call print_at
-        mov  dx, AT(15, HUD_VAL)
-        mov  si, str_off
-        cmp  byte [raster_on], 0
-        je   .m3
-        mov  si, str_on
-.m3:    call print_at
+        ONOFF raster_on, 16
+        ONOFF inv_mode, 17
 .done:  ret
 
 ; =============================================================================
@@ -1285,10 +1986,6 @@ pit_accum       dw 0
 
 kb_e0           db 0
 kb_skip         db 0
-
-; Crosshair 16x8 (left byte, right byte)
-marker_pat      db 03h, 0C0h, 03h, 0C0h, 03h, 0C0h, 0FFh, 0FFh
-                db 0FFh, 0FFh, 03h, 0C0h, 03h, 0C0h, 03h, 0C0h
 
 ; 8x8 digits 0-9, space, dot
 glyphs  db 07Ch, 0C6h, 0CEh, 0DEh, 0F6h, 0E6h, 07Ch, 000h
@@ -1309,8 +2006,17 @@ fld_fps:        FIELD 4, HUD_VAL, 3, 0
 fld_frame:      FIELD 5, HUD_VAL, 3, 0
 fld_blit:       FIELD 6, HUD_VAL, 4, 1
 fld_cache:      FIELD 7, HUD_VAL, 4, 1
-fld_cam_x:      FIELD 8, HUD_VAL, 5, 0
-fld_cam_y:      FIELD 9, HUD_VAL, 5, 0
+fld_pos_x:      FIELD 8, HUD_VAL, 5, 0
+fld_pos_y:      FIELD 9, HUD_VAL, 5, 0
+fld_speed:      FIELD 10, HUD_VAL, 5, 0
+fld_angle:      FIELD 11, HUD_VAL, 3, 0
+fld_crash:      FIELD 12, HUD_VAL, 5, 0
+
+; Position offsets (x, y) tried when a rotation would touch a wall
+nudges          db 0, 0,  0, -1,  0, 1,  -2, 0,  2, 0,  0, -2,  0, 2
+                db -2, -1,  2, -1,  -2, 1,  2, 1,  -4, 0,  4, 0
+                db -4, -2,  4, -2,  -4, 2,  4, 2
+NUM_NUDGES      equ ($ - nudges) / 2
 
 ; Command line options: db length, 'TEXT', snap_mode value
 options         db 4, 'SNAP', 1
@@ -1327,29 +2033,33 @@ str_on          db 'an   ', 0
 
 static_text:
         db 0,  HUD_COL, 'TAXI RACER', 0
-        db 1,  HUD_COL, 'Scroll-Test', 0
+        db 1,  HUD_COL, 'Fahrtest', 0
         db 3,  HUD_COL, 'Ticks 120 Hz', 0
         db 4,  HUD_COL, 'FPS', 0
         db 5,  HUD_COL, 'Ticks/Frame', 0
         db 6,  HUD_COL, 'Blit ms', 0
         db 7,  HUD_COL, 'Cache max', 0
-        db 8,  HUD_COL, 'Kamera X', 0
-        db 9,  HUD_COL, 'Kamera Y', 0
-        db 11, HUD_COL, 'VSync 3DAh', 0
-        db 13, HUD_COL, 'Kamera', 0
-        db 14, HUD_COL, 'FPS-Limit', 0
-        db 15, HUD_COL, 'Rasterbars', 0
-        db 17, HUD_COL, 'Pfeile  Kamera', 0
-        db 18, HUD_COL, 'Shift   schnell', 0
-        db 19, HUD_COL, 'S       Snap-Kamera', 0
-        db 20, HUD_COL, 'F       FPS-Limit', 0
-        db 21, HUD_COL, 'P       Rasterbars', 0
-        db 22, HUD_COL, 'ESC     Ende', 0
-        db 23, 2,  'Stadt 64x64 Bloecke = 8192x4096 px', 0
-        db 24, 2,  'Viewport 448x176, Tile-Cache 480x192', 0
+        db 8,  HUD_COL, 'Taxi X', 0
+        db 9,  HUD_COL, 'Taxi Y', 0
+        db 10, HUD_COL, 'Tempo px/s', 0
+        db 11, HUD_COL, 'Winkel', 0
+        db 12, HUD_COL, 'Crashs', 0
+        db 13, HUD_COL, 'VSync 3DAh', 0
+        db 14, HUD_COL, 'Kamera', 0
+        db 15, HUD_COL, 'FPS-Limit', 0
+        db 16, HUD_COL, 'Rasterbars', 0
+        db 17, HUD_COL, 'Invers', 0
+        db 19, HUD_COL, 'Pfeile  Fahren', 0
+        db 20, HUD_COL, 'Leert.  Handbremse', 0
+        db 21, HUD_COL, 'I Invers S Kamera', 0
+        db 22, HUD_COL, 'F Limit  P Raster', 0
+        db 23, HUD_COL, 'ESC     Ende', 0
+        db 23, 2,  'Hoch Gas, Runter Bremse/Rueckwaerts', 0
+        db 24, 2,  'Leertaste: Handbremse zum Driften', 0
         db 0FFh
 
 %include "city.inc"
+%include "sprites.inc"
 
 ; =============================================================================
 ;  BSS (zeroed at startup; not part of the .COM file)
@@ -1359,12 +2069,31 @@ code_end:
         ABSOLUTE code_end
 bss_start:
 cache_seg       resw 1
-tgt_x           resw 1                  ; camera target, world px
-tgt_xf          resw 1                  ;   fraction
-tgt_y           resw 1
-tgt_yf          resw 1
+pos_x           resw 1                  ; taxi position, world px (16.16)
+pos_xf          resw 1
+pos_y           resw 1
+pos_yf          resw 1
+vx              resw 1                  ; velocity, 8.8 iso px per step
+vy              resw 1
+fx              resw 1                  ; heading (cos, sin) * 127
+fy              resw 1
+v_fwd           resw 1                  ; velocity along / across the heading
+v_lat           resw 1
+d_fwd           resw 1
+d_lat           resw 1
+crashes         resw 1
+ct_l            resw 1                  ; collision box corners
+ct_r            resw 1
+ct_t            resw 1
+ct_b            resw 1
+lead_x          resw 1                  ; camera lead
+lead_y          resw 1
+cam_bx          resw 1                  ; camera without shake
+cam_by          resw 1
 cam_x           resw 1                  ; viewport top-left, world px
 cam_y           resw 1
+last_cam_x      resw 1                  ; camera of the last full blit
+last_cam_y      resw 1
 want_tx         resw 1
 want_ty         resw 1
 cache_tx0       resw 1                  ; world tile at the cache's top-left
@@ -1373,7 +2102,18 @@ dc_pos          resw 1
 dc_count        resw 1
 bl_line1        resw 1
 bl_n2           resw 1
-mk_col          resw 3
+spr_sx          resw 1                  ; sprite left edge, world px (even)
+spr_vbx         resw 1                  ; sprite in viewport: byte column
+spr_vy          resw 1                  ;   and line
+spr_di          resw 1                  ; cache offset of the first line
+spr_col         resw SPR_BYTES          ; ring columns of the 4 bytes
+prev_vbx        resw 1
+prev_vy         resw 1
+br_h            resw 1
+br_dst          resw 1
+br_col0         resw 1
+br_n1           resw 1
+br_n2           resw 1
 sim_tick        resw 1
 frame_tick      resw 1
 frame_ticks     resw 1
@@ -1387,16 +2127,30 @@ row_lut         resw 200                ; 400-byte row LUT
 key_state       resb 128
 key_hit         resb 128                ; FFh = pressed since last read
 numbuf          resb 8
+spr_save        resb SPR_H * SPR_BYTES  ; background under the taxi
+theta           resb 1                  ; heading 0..255 (0 = east, 64 = south)
+rot_theta       resb 1
+spr_idx         resb 1                  ; sprite angle 0..15
+in_gas          resb 1
+in_brake        resb 1
+in_steer        resb 1
+in_hbrake       resb 1
+spr_vis         resb 1
+prev_vis        resb 1
+force_full      resb 1
+shake           resb 1
+bt_lines        resb 1
 old_video_mode  resb 1
 cache_valid     resb 1
 snap_mode       resb 1
 cap_off         resb 1
 raster_on       resb 1
+inv_mode        resb 1
 modes_dirty     resb 1
 vsync_ok        resb 1
 vsync_shown     resb 1
-mk_shift        resb 1
         ALIGNB 2
+taxi_gfx        resb SPR_ANGLES * SPR_SHIFTS * SPR_FRAME        ; 8 KB
 stack_bottom:
                 resb STACK_SIZE
 stack_top:

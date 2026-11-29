@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Headless renderer test for TAXI.COM.
+"""Headless renderer and driving test for TAXI.COM.
 
 Runs the real .COM in a Unicorn x86 emulator with minimal DOS/BIOS/PIT/CGA
 stubs, drives it with simulated key presses and timer interrupts, and after
-every viewport blit compares the VRAM viewport byte for byte against a
-reference rendering of the city from build/city.inc (including the snap
-camera crosshair). Logic test only: instruction counts are not cycle
-accurate, so timings shown in the HUD are meaningless here.
+every frame blit (full or dirty rectangle) compares the whole VRAM viewport
+byte for byte against a reference rendering of the city from build/city.inc
+with the taxi from build/sprites.inc (also inverted). It also checks that
+the taxi body never overlaps a solid tile. Logic test only: instruction
+counts are not cycle accurate, so timings shown in the HUD are meaningless.
 
 Usage (after ./build.sh):
     python3 tools/emutest.py [--shots DIR]
@@ -16,6 +17,7 @@ Exit code 0 = all blits matched.
 """
 import argparse
 import os
+import random
 import re
 import subprocess
 import sys
@@ -31,7 +33,7 @@ CACHE = 0x2000          # segment returned by INT 21h/48h
 STUB = 0x0050           # segment holding a lone IRET (original vectors)
 TICK_INSNS = 3000       # instructions per 120 Hz tick
 
-SC = dict(esc=0x01, s=0x1F, f=0x21, shift=0x2A, up=0x48, left=0x4B,
+SC = dict(esc=0x01, i=0x17, s=0x1F, f=0x21, space=0x39, up=0x48, left=0x4B,
           right=0x4D, down=0x50)
 
 
@@ -55,18 +57,19 @@ def build_with_map():
     return open(com, "rb").read(), sym
 
 
-def load_city():
+def load_inc(*names):
     data, cur = {}, None
-    for line in open(os.path.join(BUILD, "city.inc")):
-        m = re.match(r"(\w+):", line)
-        if m:
-            cur = m.group(1)
-            data[cur] = []
-            continue
-        m = re.match(r"\s+db\s+(.*)", line)
-        if m and cur:
-            data[cur] += [int(v) for v in m.group(1).split(",")]
-    return data["tile_gfx"], data["metatiles"], data["city_grid"]
+    for name in names:
+        for line in open(os.path.join(BUILD, name)):
+            m = re.match(r"(\w+):", line)
+            if m:
+                cur = m.group(1)
+                data[cur] = []
+                continue
+            m = re.match(r"\s+db\s+(.*)", line)
+            if m and cur:
+                data[cur] += [int(v) & 0xFF for v in m.group(1).split(",")]
+    return data
 
 
 class Machine:
@@ -98,18 +101,18 @@ class Machine:
             if b == 0xF4:                                   # HLT (or data byte)
                 a = PSP * 16 + 0x100 + off
                 mu.hook_add(UC_HOOK_CODE, self._hlt, None, a, a)
-        a = PSP * 16 + self._after_blit_call(code)
+        a = PSP * 16 + self._after_call(code, "blit_frame")
         mu.hook_add(UC_HOOK_CODE, lambda *_: self.on_blit and self.on_blit(), None, a, a)
 
-    def _after_blit_call(self, code):
-        """Offset right after 'CALL blit_viewport' in the main loop."""
-        target = self.sym["blit_viewport"]
+    def _after_call(self, code, name):
+        """Offset right after 'CALL name' in the main loop."""
+        target = self.sym[name]
         for off in range(self.sym["main_loop"] - 0x100, len(code) - 3):
             if code[off] == 0xE8:
                 ret = off + 0x103
                 if (ret + int.from_bytes(code[off + 1:off + 3], "little")) & 0xFFFF == target:
                     return ret
-        raise RuntimeError("CALL blit_viewport not found")
+        raise RuntimeError(f"CALL {name} not found")
 
     # --- stubs ----------------------------------------------------------------
     def _flag_cf(self, cf):
@@ -219,45 +222,75 @@ class Machine:
     def r16(self, name):
         return int.from_bytes(self.mu.mem_read(PSP * 16 + self.sym[name], 2), "little")
 
+    def s16(self, name):
+        v = self.r16(name)
+        return v - 0x10000 if v & 0x8000 else v
+
     def vram_line(self, y):
         return self.mu.mem_read(0xB8000 + (y & 1) * 0x2000 + (y >> 1) * 80, 80)
 
 
 class Checker:
-    def __init__(self, m, city):
+    def __init__(self, m, data):
         self.m = m
-        self.tg, self.mt, self.grid = city
+        self.tg, self.mt, self.grid = data["tile_gfx"], data["metatiles"], data["city_grid"]
+        self.attr = data["tile_attr"]
+        self.ink, self.mask, self.box = data["taxi_ink"], data["taxi_mask"], data["taxi_box"]
         s = m.sym
         self.vp_w, self.vp_h = s["VP_W"], s["VP_H"]
         self.vp_xb, self.vp_y = s["VP_XB"], s["VP_Y"]
         self.blocks = s["MAP_BLOCKS"]
-        self.marker = list(m.mu.mem_read(PSP * 16 + s["marker_pat"], 16))
         self.blits = 0
         self.worst = 0
+        self.overlaps = 0
+        self.taxi_seen = 0
         self.cams = set()
         m.on_blit = self.check
 
-    def world_byte(self, bx, y):
-        tx, ty = bx // 4, y // 16
+    def tile_index(self, tx, ty):
         meta = self.grid[(ty // 4) * self.blocks + tx // 4]
-        t = self.mt[meta * 16 + (ty & 3) * 4 + (tx & 3)]
+        return self.mt[meta * 16 + (ty & 3) * 4 + (tx & 3)]
+
+    def world_byte(self, bx, y):
+        t = self.tile_index(bx // 4, y // 16)
         return self.tg[t * 64 + (y & 15) * 4 + (bx & 3)]
+
+    def taxi(self):
+        m = self.m
+        sx = (m.r16("pos_x") - 12) & ~1
+        return sx, m.r16("pos_y") - 8, m.r8("spr_idx")
 
     def expected(self):
         m = self.m
         cx, cy = m.r16("cam_x"), m.r16("cam_y")
+        inv = 0xFF if m.r8("inv_mode") else 0
         wb = self.vp_w // 8
-        rows = [[self.world_byte(cx // 8 + b, cy + r) for b in range(wb)]
+        rows = [[self.world_byte(cx // 8 + b, cy + r) ^ inv for b in range(wb)]
                 for r in range(self.vp_h)]
-        if m.r8("snap_mode"):                       # 16x8 crosshair, XORed
-            x0, y0 = m.r16("tgt_x") - 8 - cx, m.r16("tgt_y") - 4 - cy
-            for line in range(8):
-                bits = (self.marker[2 * line] << 8) | self.marker[2 * line + 1]
-                for i in range(16):
-                    if bits & (0x8000 >> i):
-                        x, y = x0 + i, y0 + line
-                        rows[y][x >> 3] ^= 0x80 >> (x & 7)
+        sx, sy, a = self.taxi()
+        vx, vy = sx - (cx & ~7), sy - cy
+        if 0 <= vx and vx + 32 <= self.vp_w and 0 <= vy and vy + 16 <= self.vp_h:
+            self.taxi_seen += 1
+            for line in range(16):
+                for px in range(24):
+                    o = a * 48 + line * 3 + px // 8
+                    bit = 0x80 >> (px & 7)
+                    if self.mask[o] & bit:
+                        ink = bool(self.ink[o] & bit) != bool(inv)
+                        x, y = vx + px, vy + line
+                        b = 0x80 >> (x & 7)
+                        rows[y][x >> 3] = (rows[y][x >> 3] | b) if ink else (rows[y][x >> 3] & ~b)
         return rows
+
+    def overlap(self):
+        """True if the taxi body box touches a solid tile."""
+        sx, sy, a = self.taxi()
+        x0, x1, y0, y1 = self.box[a * 4:a * 4 + 4]
+        for ty in range((sy + y0) // 16, (sy + y1) // 16 + 1):
+            for tx in range((sx + x0) // 32, (sx + x1) // 32 + 1):
+                if self.attr[self.tile_index(tx, ty)] & 0x40:
+                    return True
+        return False
 
     def check(self):
         self.blits += 1
@@ -268,6 +301,8 @@ class Checker:
             line = self.m.vram_line(self.vp_y + r)
             bad += sum(1 for b in range(wb) if line[self.vp_xb + b] != row[b])
         self.worst = max(self.worst, bad)
+        if self.overlap():
+            self.overlaps += 1
 
 
 def screenshot(m, path):
@@ -281,38 +316,81 @@ def screenshot(m, path):
     img.resize((1280, 480), Image.NEAREST).save(path)
 
 
-def scenario(code, sym, city, cmdline, shots, name):
+def scenario(code, sym, data, cmdline, shots, name):
     m = Machine(code, sym, cmdline)
-    c = Checker(m, city)
+    c = Checker(m, data)
     fails = []
 
-    def step(label, n, *keys):
+    def status(label):
+        print(f"  {label:24s} pos=({m.r16('pos_x'):4d},{m.r16('pos_y'):4d}) "
+              f"theta={m.r8('theta'):3d} v_fwd={m.s16('v_fwd'):5d} "
+              f"cam=({m.r16('cam_x'):4d},{m.r16('cam_y'):4d}) crashes={m.r16('crashes'):3d} "
+              f"mismatch={c.worst} overlaps={c.overlaps}")
+        if c.worst:
+            fails.append(f"{label}: viewport mismatch")
         c.worst = 0
+
+    def step(label, n, *keys, coast=16):
         m.press(*keys)
         m.ticks(n)
         m.release(*keys)
-        m.ticks(16)
-        print(f"  {label:26s} cam=({m.r16('cam_x'):4d},{m.r16('cam_y'):4d}) "
-              f"snap={m.r8('snap_mode')} worst mismatch={c.worst}")
-        if c.worst:
-            fails.append(label)
+        m.ticks(coast)
+        status(label)
 
     print(f"[{name}] args={cmdline!r}")
     step("start", 40)
-    step("right", 200, "right")
-    step("down", 200, "down")
-    step("up-left", 300, "up", "left")
-    step("down-right fast", 300, "down", "right", "shift")
+    x0 = m.r16("pos_x")
+    step("gas east", 160, "up", coast=0)
+    if m.s16("v_fwd") < 0x300 or m.r16("pos_x") <= x0 + 100:
+        fails.append("taxi does not accelerate")
+    step("gas + left", 60, "up", "left", coast=0)
+    if m.r8("theta") in range(0, 10):
+        fails.append("taxi does not steer")
+    step("brake", 120, "down", coast=0)
+    if m.s16("v_fwd") > 0:
+        fails.append("taxi does not brake/reverse")
+    step("reverse", 120, "down")
+    step("gas + right + drift", 120, "up", "right", "space")
     if shots:
-        screenshot(m, os.path.join(shots, f"{name}_moved.png"))
-    step("edge top-left", 3000, "up", "left", "shift")
-    step("edge bottom-right", 6000, "down", "right", "shift")
-    m.tap("s")
-    step("toggle S, move left", 400, "left")
-    m.tap("s")
-    step("toggle S, move up", 400, "up")
+        screenshot(m, os.path.join(shots, f"{name}_drive.png"))
+    # Face north (theta 192) and drive head-on into the block above the road
+    for _ in range(400):
+        if m.r8("theta") in range(184, 201):
+            break
+        m.press("up", "left")
+        m.tick()
+        m.release("up", "left")
+        m.ticks(3)
+    step("head-on into building", 120, "up")
+    if m.r16("crashes") == 0:
+        fails.append("head-on crash not registered")
+    if shots:
+        screenshot(m, os.path.join(shots, f"{name}_crash.png"))
+
+    # Random driving: lots of wall contact, rotations near walls, both modes
+    rng = random.Random(name)
+    combos = [("up",), ("up", "left"), ("up", "right"), ("up", "left", "space"),
+              ("up", "right", "space"), ("down",), ("down", "left"), ()]
+    for i in range(120):
+        keys = rng.choice(combos)
+        m.press(*keys)
+        m.ticks(rng.randint(10, 60))
+        m.release(*keys)
+        if i == 30:
+            m.tap("i")
+        if i == 60:
+            m.tap("s")
+        if i == 90:
+            m.tap("i")
+            m.tap("s")
+    m.ticks(8)
+    status("random driving")
     if shots:
         screenshot(m, os.path.join(shots, f"{name}_end.png"))
+    if c.overlaps:
+        fails.append(f"taxi overlapped buildings in {c.overlaps} frames")
+    if c.taxi_seen < c.blits:
+        fails.append(f"taxi off screen in {c.blits - c.taxi_seen} frames")
 
     m.tap("esc")
     for _ in range(50):
@@ -324,7 +402,7 @@ def scenario(code, sym, city, cmdline, shots, name):
     if m.vec[8] != (STUB, 0) or m.vec[9] != (STUB, 0):
         fails.append("interrupt vectors not restored")
     print(f"  blits checked: {c.blits}, camera positions: {len(c.cams)}, "
-          f"{'OK' if not fails else 'FAILED: ' + ', '.join(fails)}")
+          f"{'OK' if not fails else 'FAILED: ' + '; '.join(fails)}")
     return not fails
 
 
@@ -339,11 +417,11 @@ def main():
     shipped = os.path.join(BUILD, "TAXI.COM")
     if os.path.exists(shipped) and open(shipped, "rb").read() != code:
         print("warning: build/TAXI.COM differs from the test build - run ./build.sh")
-    city = load_city()
+    data = load_inc("city.inc", "sprites.inc")
 
     ok = True
     for cmdline, name in [("", "default"), ("/smooth", "smooth"), ("-SNAP", "snap")]:
-        ok &= scenario(code, sym, city, cmdline, args.shots, name)
+        ok &= scenario(code, sym, data, cmdline, args.shots, name)
     print("ALL OK" if ok else "FAILURES")
     sys.exit(0 if ok else 1)
 

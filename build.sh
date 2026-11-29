@@ -11,8 +11,9 @@ NASM=${NASM:-nasm}
 PYTHON=${PYTHON:-python3}
 mkdir -p build
 
-# Test city (tiles, metatiles, 64x64 grid) as NASM data
+# Test city (tiles, metatiles, 64x64 grid) and taxi sprites as NASM data
 "$PYTHON" tools/mkcity.py build/city.inc
+"$PYTHON" tools/mksprites.py build/sprites.inc
 
 "$NASM" -f bin -w+all -w-reloc-abs-word -I build/ -l build/taxi.lst -o build/TAXI.COM src/taxi.asm
 SIZE=$(wc -c < build/TAXI.COM | tr -d ' ')
