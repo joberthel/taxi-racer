@@ -17,8 +17,11 @@
 ;  - Game loop: 480 passengers wait (blink) around the city, no arrow ->
 ;    boarding when stopped next to one -> drive to one of 32 named destinations (blinking target frame,
 ;    16-direction HUD arrow, countdown) -> payout with time bonus
-;  - Overlays (passenger, target frame): byte-aligned, composited into the
-;    tile cache below the taxi; their rectangle is blitted when they change
+;  - Crashes with a passenger cost fare, tip and patience; at patience 0 or
+;    when the time runs out the passenger gets out unpaid and runs off
+;  - Overlays (passenger, target frame; crash sparks above the taxi):
+;    byte-aligned, composited into the tile cache below the taxi; their
+;    rectangle is blitted when they change
 ;  - ESC: clean exit (PIT, vectors, video mode, BDA keyboard state)
 ; =============================================================================
 
@@ -116,24 +119,52 @@ ST_WAVING       equ 0                   ; passenger waits (blinks) on the sidewa
 ST_BOARDING     equ 1                   ; taxi stopped next to them: getting in
 ST_IN_TAXI      equ 2                   ; drive to the destination (frame blinks)
 ST_DROPOFF      equ 3                   ; paid, passenger stands at the destination
+ST_BAIL_OUT     equ 4                   ; unpaid, passenger gets out and runs off
 NEAR_PX         equ 24                  ; stop within this distance (px / lines)
 SLOW_V          equ 60h                 ; |vx|, |vy| below this = nearly standing
 BOARD_TICKS     equ 60                  ; 0.5 s getting in
 DROP_TICKS      equ 120                 ; 1 s getting out
 NUM_WAIT        equ 480                 ; passengers waiting around the city
 SPAWN_MIN       equ 450                 ; new one this far from the taxi (off screen)
-OV_SLOTS        equ 8                   ; slot 0: target, 1..7: waiting passengers
+OV_WAIT         equ 7                   ; slots 1..7: waiting passengers
+OV_FX           equ 8                   ; slot 8: sparks (drawn above the taxi)
+OV_SLOTS        equ 9                   ; slot 0: target / passenger getting in or out
 DEST_MIN        equ 1500                ; destination: at least this far away
 FARE_BASE       equ 3                   ; fare = 3 + d / 128 dollars
 TIME_BASE       equ 10                  ; time = 10 + d * 3 / 256 seconds
 BLINK_BIT       equ 16                  ; tick bit: toggle every 16 ticks = 3.75 Hz
 MAX_OV_BYTES    equ FRM_WB * FRM_H      ; largest overlay (save-under buffer)
 %define S0(f) (ov_slots + (f) - ov_ptr) ; field f of overlay slot 0
+%define FX(f) (ov_slots + OV_FX * OV_SIZE + (f) - ov_ptr)      ; ... of the sparks slot
 TEXT_LEN        equ 20                  ; HUD text fields (destination, message)
+
+; Crashes: impact = |dvx| + |dvy| of the bounces in one physics step (8.8;
+; a head-on bounce at speed v changes it by 1.5 v)
+HIT_LIGHT       equ 300h                ; >= 2 px/step head-on: fare -19 %, patience -20
+HIT_HEAVY       equ 800h                ; >= 5.3 px/step head-on (76 % top speed):
+                                        ;   also tip halved, patience -40, sparks
+CRASH_COOL      equ 60                  ; ticks (0.5 s) without a further penalty
+PAT_MAX         equ 100                 ; patience at boarding
+PAT_LIGHT       equ 20
+PAT_HEAVY       equ 40
+SPARK_TICKS     equ 30                  ; sparks visible for ~4 frames (0.25 s)
+SPK_DX          equ 20                  ; impact point: taxi edge (px / lines)
+SPK_DY          equ 8
+BAIL_TICKS      equ 180                 ; 1.5 s running off
+BAIL_OFF_X      equ 16                  ; start next to the taxi (px / lines)
+BAIL_OFF_Y      equ 10
 
 ; HUD arrow position (bytes / scanlines)
 ARW_XB          equ 67
 ARW_Y           equ 64
+; HUD patience bar (row 12): 2 px frame, 2 px gap, 100 px fill (1 px per
+; point), 2 px gap, 2 px frame = pixels 532..639 (bytes 66..79)
+PAT_XB          equ 66
+PAT_WB          equ 14
+PAT_Y           equ 12 * 8 + 1          ; top frame line (then 4 fill lines, frame)
+%if PAT_XB & 1 || PAT_WB & 1
+  %error "patience bar must be word aligned"
+%endif
 
 ; Scancodes (set 1)
 SC_ESC          equ 01h
@@ -217,6 +248,7 @@ start:
         call get_heading
         mov  byte [modes_dirty], 1
         mov  byte [arrow_shown], 0FFh   ; force first arrow draw
+        mov  byte [pat_shown], 0FFh     ; ... and patience bar (with frame)
         mov  word [lfsr], 0ACE1h
         call init_overlays
         call init_passengers
@@ -277,6 +309,7 @@ main_loop:
         call update_cache
         call ov_draw_all                ; overlays below the taxi
         call sprite_draw
+        call fx_draw                    ; sparks above it
         call elapsed_tenths
         cmp  ax, [cache_peak]
         jbe  .nopeak
@@ -292,8 +325,9 @@ main_loop:
         call elapsed_tenths
         mov  [blit_time], ax
 
-        call sprite_restore             ; clean background for the next frame
-        call ov_restore_all             ; (reverse order of drawing)
+        call fx_restore                 ; clean background for the next frame
+        call sprite_restore             ; (reverse order of drawing)
+        call ov_restore_all
 
         call update_hud
 
@@ -866,7 +900,8 @@ try_rotate:
         mov  [theta], al
         ret
 
-; AX = velocity component of an axis that hit a wall -> AX = bounced
+; AX = velocity component of an axis that hit a wall -> AX = bounced.
+; Adds |change| to the impact of this step. Clobbers DX.
 bounce:
         push ax
         call abs_ax
@@ -875,13 +910,23 @@ bounce:
         jb   .soft
         mov  byte [shake], SHAKE_FRAMES
         inc  word [crashes]
-.soft:  sar  ax, 1
+.soft:  mov  dx, ax
+        sar  ax, 1
         neg  ax
+        push ax
+        sub  ax, dx                     ; new - old
+        call abs_ax
+        add  [impact], ax
+        pop  ax
         ret
 
 ; Integrate the position, one axis at a time; a blocked axis bounces
 ; (v = -v/2) while the other one keeps sliding along the wall.
 move_taxi:
+        xor  ax, ax
+        mov  [impact], ax
+        mov  [hit_dx], ax
+        mov  [hit_dy], ax
         mov  ax, [vx]
         mov  bh, al                     ; BX = fraction part << 8
         xor  bl, bl
@@ -898,7 +943,11 @@ move_taxi:
         mov  [pos_xf], cx
         jmp  .y
 .hitx:  mov  ax, [vx]
-        call bounce
+        mov  word [hit_dx], SPK_DX      ; impact point: front / rear edge
+        test ax, ax
+        jns  .hx
+        mov  word [hit_dx], -SPK_DX
+.hx:    call bounce
         mov  [vx], ax
 
 .y:     mov  ax, [vy]                   ; screen y = vy * ASPECT_Y / 256
@@ -918,11 +967,29 @@ move_taxi:
         jc   .hity
         mov  [pos_y], dx
         mov  [pos_yf], cx
-        ret
+        jmp  note_hit
 .hity:  mov  ax, [vy]
-        call bounce
+        mov  word [hit_dy], SPK_DY
+        test ax, ax
+        jns  .hy
+        mov  word [hit_dy], -SPK_DY
+.hy:    call bounce
         mov  [vy], ax
-        ret
+        ; fall through
+; Keep the strongest impact since the last frame and where it happened
+; (read and cleared by the game once per frame)
+note_hit:
+        mov  ax, [impact]
+        cmp  ax, [hit_max]
+        jbe  .r
+        mov  [hit_max], ax
+        mov  ax, [pos_x]
+        add  ax, [hit_dx]
+        mov  [hit_px], ax
+        mov  ax, [pos_y]
+        add  ax, [hit_dy]
+        mov  [hit_py], ax
+.r:     ret
 
 ; =============================================================================
 ;  Camera
@@ -1454,7 +1521,7 @@ invert_gfx:
         add  si, 2 * SPR_BYTES
         loop .s
         mov  si, pax_ovl                ; overlays: (keep, ink) pairs
-        mov  cx, PAX_WB * PAX_H + FRM_WB * FRM_H
+        mov  cx, (ovl_end - pax_ovl) / 2
 .o:     mov  ax, [si]
         not  al
         not  ah
@@ -2012,6 +2079,53 @@ draw_arrow:
         jnz  .l
         ret
 
+; Patience bar: AL = 0..100 filled pixels. The frame lines are drawn only
+; the first time (pat_shown = FFh), then just the 4 fill lines (56 bytes).
+; ES = VRAM.
+draw_patience:
+        mov  cl, al
+        mov  byte [bar_buf], 0Ch        ; left frame: pixels 532, 533
+        mov  bx, 1
+.f:     cmp  cl, 8
+        jb   .part
+        mov  byte [bar_buf + bx], 0FFh
+        sub  cl, 8
+        inc  bx
+        jmp  .f
+.part:  mov  al, 0FFh                   ; top CL bits
+        shr  al, cl
+        not  al
+        mov  [bar_buf + bx], al
+.z:     inc  bx
+        cmp  bx, PAT_WB
+        jae  .e
+        mov  byte [bar_buf + bx], 0
+        jmp  .z
+.e:     or   byte [bar_buf + PAT_WB - 1], 03h   ; right frame: pixels 638, 639
+        mov  bx, (PAT_Y + 1) * 2
+        mov  dx, 4
+.l:     mov  si, bar_buf
+        call bar_line
+        dec  dx
+        jnz  .l
+        cmp  byte [pat_shown], 0FFh
+        jne  .r
+        mov  si, bar_edge               ; bottom (BX already there) and top
+        call bar_line
+        mov  bx, PAT_Y * 2
+        mov  si, bar_edge
+        call bar_line
+.r:     ret
+
+; SI = PAT_WB bytes -> VRAM line row_lut[BX / 2], BX += 2
+bar_line:
+        mov  di, [row_lut + bx]
+        add  di, PAT_XB
+        mov  cx, PAT_WB / 2
+        rep  movsw
+        add  bx, 2
+        ret
+
 %macro FIELD 4                          ; row, col, digits, decimals
         db %1, %2, %3, %4
         times 8 db 0FFh
@@ -2047,7 +2161,13 @@ update_hud:
         SHOWNUM time_left, fld_time
         SHOWNUM rides, fld_rides
 
-        mov  al, [arrow_dir]
+        mov  al, [patience]
+        cmp  al, [pat_shown]
+        je   .arrow
+        call draw_patience
+        mov  al, [patience]
+        mov  [pat_shown], al
+.arrow: mov  al, [arrow_dir]
         cmp  al, [arrow_shown]
         je   .name
         mov  [arrow_shown], al
@@ -2256,6 +2376,7 @@ start_search:
         mov  byte [g_state], ST_WAVING
         mov  word [time_left], 0
         mov  word [fare], 0
+        mov  byte [patience], 0         ; empty bar while nobody is aboard
         mov  word [name_ptr], str_search
         mov  byte [name_dirty], 1
         mov  si, msg_wave
@@ -2360,6 +2481,182 @@ show_pax:
         mov  byte [S0(ov_h)], PAX_H
 .r:     ret
 
+; Once per frame: sparks after heavy impacts (any state) and the crash
+; cooldown. -> [g_hit] = impact to punish (0: none or still cooling down)
+crash_fx:
+        mov  ax, [g_dt]
+        sub  [fx_timer], ax
+        jg   .f1
+        mov  word [fx_timer], 0
+        mov  word [FX(ov_ptr)], 0       ; sparks gone
+.f1:    xor  ax, ax
+        xchg ax, [hit_max]              ; strongest impact since the last frame
+        cmp  ax, HIT_HEAVY
+        jb   .cool
+        mov  bx, [hit_px]               ; sparks centred on the impact point
+        sub  bx, SPK_WB * 4
+        mov  [FX(ov_x)], bx
+        mov  bx, [hit_py]
+        sub  bx, SPK_H / 2
+        mov  [FX(ov_y)], bx
+        mov  word [FX(ov_ptr)], spark_ovl
+        mov  byte [FX(ov_wb)], SPK_WB
+        mov  byte [FX(ov_h)], SPK_H
+        mov  word [fx_timer], SPARK_TICKS
+.cool:  mov  cx, [crash_cool]
+        jcxz .r
+        sub  cx, [g_dt]
+        jae  .c1
+        xor  cx, cx
+.c1:    mov  [crash_cool], cx
+        xor  ax, ax                     ; cooling down: no penalty
+.r:     mov  [g_hit], ax
+        ret
+
+; ES:DI = text, AX = value -> decimal digits (no leading zeros), DI advanced
+put_num:
+        mov  bx, 10
+        xor  cx, cx
+.d:     xor  dx, dx
+        div  bx
+        push dx
+        inc  cx
+        test ax, ax
+        jnz  .d
+.o:     pop  ax
+        add  al, '0'
+        stosb
+        loop .o
+        ret
+
+; ES:DI = text, SI = null-terminated string -> copied, DI advanced.
+; Preserves AX.
+put_str:
+        push ax
+.l:     lodsb
+        test al, al
+        jz   .r
+        stosb
+        jmp  .l
+.r:     pop  ax
+        ret
+
+; Crash with a passenger aboard: AX = impact (>= HIT_LIGHT).
+; Light: fare - (fare/8 + fare/16) (-19 %, at least $1), patience -20.
+; Heavy: the same fare cut, tip (time bonus) halved, patience -40.
+; Shows the penalty in the status line. -> CF = 1 if the patience is used up.
+penalty:
+        mov  word [crash_cool], CRASH_COOL
+        push ds
+        pop  es
+        mov  bx, ax                     ; BX = impact
+        mov  ax, [fare]
+        mov  cl, 3
+        shr  ax, cl
+        mov  cx, ax
+        shr  ax, 1
+        add  ax, cx                     ; AX = cut
+        jnz  .c
+        cmp  [fare], ax
+        je   .c                         ; (no fare, nothing to cut)
+        inc  ax
+.c:     sub  [fare], ax
+        mov  di, msg_buf
+        mov  bp, PAT_LIGHT              ; (put_num clobbers AX..DX)
+        cmp  bx, HIT_HEAVY
+        jae  .heavy
+        mov  si, str_hit1               ; "AUA! PREIS -$n"
+        call put_str
+        call put_num
+        jmp  .msg
+.heavy: inc  byte [tip_shift]           ; (at most 2: patience runs out first)
+        mov  bp, PAT_HEAVY
+        mov  si, str_hit2               ; "CRASH! -$n BONUS/2"
+        call put_str
+        call put_num
+        mov  si, str_hit2b
+        call put_str
+.msg:   mov  cx, msg_buf + TEXT_LEN     ; pad with blanks
+        sub  cx, di
+        mov  al, ' '
+        rep  stosb
+        mov  si, msg_buf
+        call set_msg
+        mov  ax, bp
+        mov  dl, al
+        mov  al, [patience]
+        sub  al, dl
+        ja   .ok                        ; still > 0
+        mov  byte [patience], 0
+        stc
+        ret
+.ok:    mov  [patience], al
+        clc
+        ret
+
+; SI = message: the passenger gets out without paying ($0, no tip) and
+; runs off from the taxi's left side (door), then the search goes on.
+bail_out:
+        call set_msg
+        mov  byte [g_state], ST_BAIL_OUT
+        mov  word [g_timer], BAIL_TICKS
+        xor  ax, ax
+        mov  [fare], ax
+        mov  [bonus], ax
+        mov  [time_left], ax
+        mov  byte [arrow_dir], 16       ; no arrow
+        mov  word [name_ptr], str_none
+        mov  byte [name_dirty], 1
+        mov  al, [theta]                ; left of the heading, as 0 = E,
+        sub  al, 64 - 32                ;   1 = S, 2 = W, 3 = N
+        mov  cl, 6
+        shr  al, cl
+        mov  [bail_dir], al
+        mov  ax, [pos_x]
+        mov  [bail_x], ax
+        mov  ax, [pos_y]
+        mov  [bail_y], ax
+        ; fall through
+; Overlay slot 0 = running passenger, BAIL_TICKS - g_timer ticks after
+; getting out: 60 px/s sideways or 22.5 lines/s up / down, legs swapping
+; at the blink rate
+bail_show:
+        mov  ax, BAIL_TICKS
+        sub  ax, [g_timer]              ; AX = ticks since getting out
+        mov  bx, [bail_x]
+        mov  dx, [bail_y]
+        test byte [bail_dir], 1
+        jnz  .vert
+        shr  ax, 1                      ; E / W: e / 2 px
+        add  ax, BAIL_OFF_X
+        test byte [bail_dir], 2
+        jz   .e
+        neg  ax
+.e:     add  bx, ax
+        jmp  .set
+.vert:  mov  cl, 3                      ; S / N: e * 3 / 16 lines
+        shr  ax, cl
+        mov  cx, ax
+        shr  ax, 1
+        add  ax, cx
+        add  ax, BAIL_OFF_Y
+        test byte [bail_dir], 2
+        jz   .s
+        neg  ax
+.s:     add  dx, ax
+.set:   sub  bx, PAX_WB * 4
+        mov  [S0(ov_x)], bx
+        sub  dx, PAX_H / 2
+        mov  [S0(ov_y)], dx
+        mov  ax, walk1_ovl
+        cmp  byte [g_blink], 0
+        je   .w
+        mov  ax, walk2_ovl
+.w:     mov  [S0(ov_ptr)], ax
+        mov  byte [S0(ov_wb)], PAX_WB
+        mov  byte [S0(ov_h)], PAX_H
+        ret
+
 ; Once per frame: advance the passenger state machine.
 game_update:
         call lfsr_next
@@ -2373,8 +2670,12 @@ game_update:
         jz   .ph
         inc  al
 .ph:    mov  [g_blink], al
-        cmp  byte [g_state], ST_WAVING
+        call crash_fx
+        mov  al, [g_state]
+        cmp  al, ST_WAVING
         je   .waving
+        cmp  al, ST_BAIL_OUT
+        je   .bail
         call target_vec
 
         mov  al, [g_state]
@@ -2391,6 +2692,12 @@ game_update:
         mov  ax, [g_dt]
         sub  [g_timer], ax
         jg   .r
+        jmp  start_search
+
+        ; --- BAIL_OUT: the passenger runs off, then look for the next one ---
+.bail:  mov  ax, [g_dt]
+        sub  [g_timer], ax
+        jg   bail_show
         jmp  start_search
 
         ; --- WAVING: no arrow; stop next to one of the visible passengers ---
@@ -2431,29 +2738,38 @@ game_update:
         sub  [g_timer], ax
         jg   .r
         mov  byte [g_state], ST_IN_TAXI
-        mov  word [bonus], 0
+        mov  byte [patience], PAT_MAX
+        mov  byte [tip_shift], 0
+        mov  word [crash_cool], 0
         call spawn_one                  ; a new passenger waits elsewhere
         mov  bx, [g_slot]
         mov  byte [spot_busy + bx], 0
         jmp  pick_dest
 
 .in_taxi:
-        ; countdown in whole seconds
-        mov  ax, [g_dt]
+        ; crash: fare, tip and patience; patience used up -> passenger leaves
+        mov  ax, [g_hit]
+        cmp  ax, HIT_LIGHT
+        jb   .cnt
+        call penalty
+        jnc  .cnt
+        mov  si, msg_angry
+        jmp  bail_out
+        ; countdown in whole seconds; time up -> passenger leaves
+.cnt:   mov  ax, [g_dt]
         add  ax, [sec_acc]
 .sec:   cmp  ax, 120
         jb   .s2
         sub  ax, 120
-        cmp  word [time_left], 0
-        je   .sec
         dec  word [time_left]
         jnz  .sec
-        push ax
         mov  si, msg_late
-        call set_msg
-        pop  ax
-        jmp  .sec
+        jmp  bail_out
 .s2:    mov  [sec_acc], ax
+        mov  ax, [time_left]            ; tip = seconds left, halved per
+        mov  cl, [tip_shift]            ;   heavy crash
+        shr  ax, cl
+        mov  [bonus], ax
         ; blinking target frame around the destination
         mov  word [S0(ov_ptr)], 0
         cmp  byte [g_blink], 0
@@ -2471,9 +2787,8 @@ game_update:
         je   .r
         call is_slow
         jnc  .r
-        ; arrived: fare + 1 dollar per second left
-        mov  ax, [time_left]
-        mov  [bonus], ax
+        ; arrived: fare + tip (bonus)
+        mov  ax, [bonus]
         add  ax, [fare]
         add  [account], ax
         inc  word [rides]
@@ -2620,33 +2935,45 @@ ov_store:
         rep  movsw
         ret
 
-; Run %1 for every slot (%2 = 1: forward, store back; 0: backward, read only)
-%macro OV_EACH 2
+; Run %1 for slots %3..%4 (%2 = 1: forward, store back; 0: backward, read only)
+%macro OV_EACH 4
 %if %2
-        mov  byte [ov_k], 0
+        mov  byte [ov_k], %3
 %%l:    mov  al, [ov_k]
         call ov_load
         call %1
         call ov_store
         inc  byte [ov_k]
-        cmp  byte [ov_k], OV_SLOTS
-        jb   %%l
+        cmp  byte [ov_k], %4
+        jbe  %%l
 %else
-        mov  byte [ov_k], OV_SLOTS - 1
+        mov  byte [ov_k], %4
 %%l:    mov  al, [ov_k]
         call ov_load
         call %1
         dec  byte [ov_k]
+  %if %3 == 0
         jns  %%l
+  %else
+        cmp  byte [ov_k], %3
+        jge  %%l
+  %endif
 %endif
         ret
 %endmacro
 
-ov_draw_all:            OV_EACH ov_draw, 1
-ov_restore_all:         OV_EACH ov_restore, 0
-ov_blit_dirty_all:      OV_EACH ov_blit_dirty, 0
-ov_store_prev_all:      OV_EACH ov_store_prev, 1
+ov_draw_all:            OV_EACH ov_draw, 1, 0, OV_FX - 1        ; below the taxi
+fx_draw:                OV_EACH ov_draw, 1, OV_FX, OV_FX        ; above it
+fx_restore:             OV_EACH ov_restore, 0, OV_FX, OV_FX
+ov_restore_all:         OV_EACH ov_restore, 0, 0, OV_FX - 1
+ov_blit_dirty_all:      OV_EACH ov_blit_dirty, 0, 0, OV_SLOTS - 1
+ov_store_prev_all:      OV_EACH ov_store_prev, 1, 0, OV_SLOTS - 1
+%if OV_FX != OV_SLOTS - 1 || OV_WAIT != OV_FX - 1
+  %error "slot layout: 0 target, 1..OV_WAIT waiting, OV_FX last"
+%endif
 
+; Save-under buffers: slot 0 MAX_OV_BYTES, 1..OV_WAIT a passenger each,
+; then the sparks slot (last, so its size never moves another buffer)
 init_overlays:
         mov  dx, ov_save0
         mov  byte [ov_k], 0
@@ -2664,8 +2991,8 @@ init_overlays:
         ret
 
 ; Waiting passengers fully inside the viewport -> vis_list (at most
-; OV_SLOTS - 1; checked for boarding next frame) and, in the light blink
-; phase, overlay slots 1..7. The one getting in is drawn steady in slot 0.
+; OV_WAIT; checked for boarding next frame) and, in the light blink
+; phase, overlay slots 1..OV_WAIT. The one getting in is drawn steady in slot 0.
 ; Only the spots of the metatile rows the viewport touches are scanned.
 assign_waiting:
         mov  word [vis_n], 0
@@ -2707,7 +3034,7 @@ assign_waiting:
         shr  bx, 1
         inc  bx
         mov  [vis_n], bx
-        cmp  bx, OV_SLOTS - 1
+        cmp  bx, OV_WAIT
         jae  .fill
 .next:  inc  bp
         jmp  .p
@@ -2734,8 +3061,8 @@ assign_waiting:
         mov  byte [si + ov_wb - ov_ptr], PAX_WB
         mov  byte [si + ov_h - ov_ptr], PAX_H
 .fn:    inc  byte [ov_k]
-        cmp  byte [ov_k], OV_SLOTS
-        jb   .f
+        cmp  byte [ov_k], OV_WAIT
+        jbe  .f
         ret
 
 ; Camera unchanged: blit the overlay's old and new rectangle if it appeared,
@@ -2827,8 +3154,16 @@ str_none:       TEXT '-'
 msg_wave:       TEXT 'WER WINKT DA?'
 msg_board:      TEXT 'GAST STEIGT EIN...'
 msg_drive:      TEXT 'BITTE ZUM ZIEL!'
-msg_late:       TEXT 'ZU SP[T! KEIN BONUS'
 msg_paid:       TEXT 'DANKE! BEZAHLT.'
+msg_angry:      TEXT "MIR REICHT'S! $0"
+msg_late:       TEXT 'ZU SP[T! $0, TSCH]SS'
+str_hit1        db 'AUA! PREIS -$', 0           ; + fare cut (light crash)
+str_hit2        db 'CRASH! -$', 0               ; + fare cut (heavy crash)
+str_hit2b       db ' BONUS/2', 0
+
+; Patience bar frame line (pixels 532..639)
+bar_edge        db 0Fh
+                times PAT_WB - 1 db 0FFh
 
 msg_mem_error   db 'TAXI: Nicht genug Speicher.', 13, 10, '$'
 str_cap         db '15   ', 0
@@ -2842,6 +3177,7 @@ static_text:
         db 4,  HUD_COL, 'Bonus  $', 0
         db 5,  HUD_COL, 'Zeit   s', 0
         db 6,  HUD_COL, 'Fahrten', 0
+        db 12, HUD_COL, 'Geduld', 0
         db 13, HUD_COL, 'FPS', 0
         db 14, HUD_COL, 'Blit ms', 0
         db 15, HUD_COL, 'FPS-Limit', 0
@@ -2852,7 +3188,7 @@ static_text:
         db 21, HUD_COL, 'F FPS-Limit', 0
         db 22, HUD_COL, 'ESC     Ende', 0
         db 23, 2,  'Winkenden Fahrgast abholen: daneben anhalten.', 0
-        db 24, 2,  'Am Ziel im blinkenden Rahmen anhalten.', 0
+        db 24, 2,  'Am Ziel im blinkenden Rahmen anhalten. Crashs kosten Geld + Geduld.', 0
         db 0FFh
 
 %include "city.inc"
@@ -2879,6 +3215,12 @@ v_lat           resw 1
 d_fwd           resw 1
 d_lat           resw 1
 crashes         resw 1
+impact          resw 1                  ; |dvx| + |dvy| of this physics step
+hit_dx          resw 1                  ; ... impact point relative to the taxi
+hit_dy          resw 1
+hit_max         resw 1                  ; strongest impact since the last frame
+hit_px          resw 1                  ; ... and its world point
+hit_py          resw 1
 ct_x            resw 1                  ; collision: sprite x
 ct_r            resw 1                  ; ... rightmost car pixel of a band
 ct_si           resw 1                  ; ... span pointer, first line,
@@ -2959,7 +3301,7 @@ msg_dirty       resb 1
 lfsr            resw 1
 g_slot          resw 1                  ; spot of the passenger getting in
 vis_n           resw 1
-vis_list        resw OV_SLOTS - 1       ; waiting passengers inside the viewport
+vis_list        resw OV_WAIT            ; waiting passengers inside the viewport
 w_end           resw 1
 g_last          resw 1                  ; tick of the last game update
 g_dt            resw 1                  ; ticks since then
@@ -2976,6 +3318,17 @@ account         resw 1
 rides           resw 1
 name_ptr        resw 1
 msg_ptr         resw 1
+g_hit           resw 1                  ; impact to punish this frame (0 = none)
+crash_cool      resw 1                  ; ticks until the next penalty
+fx_timer        resw 1                  ; ticks the sparks stay visible
+bail_x          resw 1                  ; taxi position when the passenger left
+bail_y          resw 1
+msg_buf         resb TEXT_LEN           ; status line built at run time
+bar_buf         resb PAT_WB             ; patience bar fill line
+patience        resb 1                  ; 0..PAT_MAX (0 = nobody aboard)
+pat_shown       resb 1                  ; value on screen (FFh = draw frame)
+tip_shift       resb 1                  ; tip = seconds left >> tip_shift
+bail_dir        resb 1                  ; running direction: 0 E, 1 S, 2 W, 3 N
         ALIGNB 2
 ; Overlay working set: ov_load copies a slot here, ov_store copies it back
 ov_ptr          resw 1                  ; overlay image (0 = none)
@@ -3000,8 +3353,9 @@ OV_SIZE         equ ov_end - ov_ptr
 ov_n            resb 1
 ov_k            resb 1                  ; slot loop counter
 ov_slots        resb OV_SIZE * OV_SLOTS
-ov_save0        resb MAX_OV_BYTES           ; slot 0, then slots 1..7 (init_overlays)
-ov_savew        resb PAX_WB * PAX_H * (OV_SLOTS - 1)
+ov_save0        resb MAX_OV_BYTES           ; slot 0, then slots 1..7, sparks (init_overlays)
+ov_savew        resb PAX_WB * PAX_H * OV_WAIT
+ov_savefx       resb SPK_WB * SPK_H     ; sparks (slot OV_FX)
 spot_busy       resb NUM_PICKUP         ; 1 = a passenger waits at this spot
         ALIGNB 2
 taxi_gfx        resb SPR_ANGLES * SPR_SHIFTS * SPR_FRAME        ; 12 KB

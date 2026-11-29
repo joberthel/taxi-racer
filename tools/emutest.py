@@ -7,10 +7,14 @@ every frame blit (full or dirty rectangle) compares the whole VRAM viewport
 byte for byte against a reference rendering of the city from build/city.inc
 with the taxi from build/sprites.inc (also inverted). It also checks that
 the taxi body never overlaps a solid tile. The overlays (waiting passenger,
-target frame) are part of the reference picture. A ride test plays five
-fares in a row (8 waiting passengers without arrow, pickup, destination,
-payout, HUD), and the HUD arrow is checked in all 16 directions. Logic test only: instruction
-counts are not cycle accurate, so timings shown in the HUD are meaningless.
+target frame, sparks above the taxi, passenger running off) are part of the
+reference picture. A ride test plays five fares in a row (waiting passengers
+without arrow, pickup, destination, payout, HUD), and the HUD arrow is
+checked in all 16 directions. Crash rides check the light and heavy crash
+penalties (fare, tip, patience, cooldown, sparks, HUD message and patience
+bar) and the bail-out at patience 0 and on timeout. Logic test only:
+instruction counts are not cycle accurate, so timings shown in the HUD are
+meaningless.
 
 Usage (after ./build.sh):
     python3 tools/emutest.py [--shots DIR]
@@ -274,8 +278,10 @@ class Checker:
         self.span, self.hit = data["taxi_span"], data["tile_hit"]
         self.spr_w, self.spr_h = m.sym["SPR_W"], m.sym["SPR_H"]
         self.spr_bytes = m.sym["SPR_BYTES"]
-        self.ovl = {m.sym["pax_ovl"]: data["pax_ovl"], m.sym["frame_ovl"]: data["frame_ovl"]}
+        self.ovl = {m.sym[k]: data[k] for k in
+                    ("pax_ovl", "frame_ovl", "walk1_ovl", "walk2_ovl", "spark_ovl")}
         self.ov_seen = 0
+        self.seen = {}                  # overlay image -> frames drawn
         self.anchor = m.sym["SPR_ANCHOR_X"], m.sym["SPR_ANCHOR_Y"]
         s = m.sym
         self.vp_w, self.vp_h = s["VP_W"], s["VP_H"]
@@ -319,19 +325,25 @@ class Checker:
         wb = wb_vp = self.vp_w // 8
         rows = [[self.world_byte(cx // 8 + b, cy + r) ^ inv for b in range(wb)]
                 for r in range(self.vp_h)]
-        for k in range(m.sym["OV_SLOTS"]):
+
+        def overlay(k):
             ptr, wb, h, ox, oy = m.ov_slot(k)
             if not ptr:
-                continue
+                return
             ox, oy = ox // 8 - cx // 8, oy - cy
             if 0 <= ox <= wb_vp - wb and 0 <= oy <= self.vp_h - h:
                 self.ov_seen += 1
+                self.seen[ptr] = self.seen.get(ptr, 0) + 1
                 d = self.ovl[ptr]
                 for r in range(h):
                     for b in range(wb):
                         keep, ink = d[(r * wb + b) * 2:][:2]
                         bg = rows[oy + r][ox + b] ^ inv
                         rows[oy + r][ox + b] = ((bg & keep) | ink) ^ inv
+        fx = m.sym["OV_FX"]
+        for k in range(m.sym["OV_SLOTS"]):
+            if k != fx:
+                overlay(k)
         sx, sy, a = self.taxi()
         vx, vy = sx - (cx & ~7), sy - cy
         if 0 <= vx and vx + self.spr_bytes * 8 <= self.vp_w and 0 <= vy \
@@ -342,6 +354,7 @@ class Checker:
                 x, y = vx + px, vy + line
                 b = 0x80 >> (x & 7)
                 rows[y][x >> 3] = (rows[y][x >> 3] | b) if ink else (rows[y][x >> 3] & ~b)
+        overlay(fx)                     # sparks above the taxi
         return rows
 
     def overlap(self):
@@ -410,7 +423,8 @@ def hud_text(m, data, row, col, text):
 def rides(m, c, data, fails, shots, name, n=5):
     """Plays n fares in a row: stop next to the waiting passenger, wait for
     boarding, stop at the destination, check payout and HUD; then checks
-    the HUD arrow in all 16 directions."""
+    the HUD arrow in all 16 directions. Then crash penalties, patience and
+    the passenger bailing out (crash_rides)."""
     s = m.sym
 
     def w16(var, v):
@@ -565,6 +579,178 @@ def rides(m, c, data, fails, shots, name, n=5):
         if not hud_text(m, data, 2, 72, str(m.r16("account")).rjust(5)):
             fails.append(f"ride {k}: account not shown in the HUD")
     status("rides done")
+
+    def bar_ok(p):
+        """Patience bar in VRAM: 2 px frame, 2 px gap, p px fill (pixels
+        532..639 on 6 lines from PAT_Y)."""
+        xb, wb, y0 = s["PAT_XB"], s["PAT_WB"], s["PAT_Y"]
+        fill = {532, 533, 638, 639} | set(range(536, 536 + p))
+        for line in range(6):
+            on = set(range(532, 640)) if line in (0, 5) else fill
+            want = [sum(0x80 >> i for i in range(8) if (xb + b) * 8 + i in on)
+                    for b in range(wb)]
+            if list(m.vram_line(y0 + line)[xb:xb + wb]) != want:
+                return False
+        return True
+
+    def msg_ok(text):
+        return hud_text(m, data, 11, 60, text.ljust(20))
+
+    def cut(f):
+        return max(1, (f >> 3) + (f >> 4)) if f else 0
+
+    def crash_rides():
+        """Light crash (fare -19 %, patience -20), cooldown, heavy crash
+        (also tip halved, patience -40, sparks above the taxi), patience
+        bar, bail-out at patience 0 and on timeout (message, $0, passenger
+        runs off, back to searching)."""
+        st = {k: s[k] for k in ("ST_WAVING", "ST_IN_TAXI", "ST_BAIL_OUT")}
+        spark, walks = s["spark_ovl"], (s["walk1_ovl"], s["walk2_ovl"])
+        # bridge south of the start: the east railing is the wall
+        wall = next(x for x in range(3880, 3960) if (place(x, 2432), c.overlap())[1]) - 1
+
+        def board(k):
+            px, py = pax_pos(k)
+            if not stop_near(px, py):
+                return False
+            m.ticks(24 + 80)
+            return m.r8("g_state") == st["ST_IN_TAXI"]
+
+        def crash(v):
+            """Drive east into the railing at speed v (8.8 px per step)."""
+            place(wall - 2, 2432)
+            w16("vx", v)
+            crashes = m.r16("crashes")
+            m.ticks(12)
+            m.sync()                     # stand still after the bounce
+            w16("vx", 0)
+            w16("vy", 0)
+            if m.r16("crashes") == crashes:
+                fails.append(f"crash at {v:#x} not registered")
+
+        if not board(5):
+            fails.append(f"crash ride: no boarding (state {m.r8('g_state')})")
+            return
+        m.ticks(8)
+        if m.r8("patience") != 100 or not bar_ok(100):
+            fails.append(f"boarding: patience {m.r8('patience')} / bar not full")
+
+        # light crash: fare -19 %, patience -20, message
+        f0, acc, rides0 = m.r16("fare"), m.r16("account"), m.r16("rides")
+        crash(0x300)
+        m.ticks(8)
+        f1 = m.r16("fare")
+        print(f"  light crash: fare {f0} -> {f1}, patience {m.r8('patience')}, "
+              f"tip shift {m.r8('tip_shift')}")
+        if f1 != f0 - cut(f0) or m.r8("patience") != 80 or m.r8("tip_shift") != 0:
+            fails.append(f"light crash: fare {f0} -> {f1}, patience {m.r8('patience')}, "
+                         f"tip shift {m.r8('tip_shift')}")
+        if not msg_ok(f"AUA! PREIS -${cut(f0)}") or not bar_ok(80) \
+                or not hud_text(m, data, 3, 72, str(f1).rjust(5)):
+            fails.append("light crash: message / fare / patience bar not shown")
+
+        # within the cooldown (0.5 s) another bump costs nothing
+        crash(0x300)
+        m.ticks(8)
+        if m.r16("fare") != f1 or m.r8("patience") != 80:
+            fails.append(f"cooldown: penalty applied twice (fare {m.r16('fare')}, "
+                         f"patience {m.r8('patience')})")
+
+        # heavy crash: fare cut, tip halved, patience -40, sparks
+        m.ticks(70)
+        seen = c.seen.get(spark, 0)
+        place(wall - 2, 2432)
+        w16("vx", 0x700)
+        m.resume()
+        for _ in range(16):
+            m.tick()
+            if c.seen.get(spark, 0) > seen:
+                break
+        if shots:
+            screenshot(m, os.path.join(shots, f"{name}_sparks.png"))
+        m.ticks(12)
+        m.sync()
+        w16("vx", 0)
+        w16("vy", 0)
+        m.ticks(8)
+        f2 = m.r16("fare")
+        print(f"  heavy crash: fare {f1} -> {f2}, patience {m.r8('patience')}, "
+              f"tip shift {m.r8('tip_shift')}, bonus {m.r16('bonus')} of "
+              f"{m.r16('time_left')} s, spark frames {c.seen.get(spark, 0) - seen}")
+        if f2 != f1 - cut(f1) or m.r8("patience") != 40 or m.r8("tip_shift") != 1 \
+                or m.r16("bonus") != m.r16("time_left") >> 1:
+            fails.append(f"heavy crash: fare {f1} -> {f2}, patience {m.r8('patience')}, "
+                         f"tip shift {m.r8('tip_shift')}, bonus {m.r16('bonus')}")
+        if not msg_ok(f"CRASH! -${cut(f1)} BONUS/2") or not bar_ok(40):
+            fails.append("heavy crash: message / patience bar not shown")
+        if not 2 <= c.seen.get(spark, 0) - seen <= 6:
+            fails.append(f"heavy crash: sparks shown in {c.seen.get(spark, 0) - seen} frames")
+        status("crashes")
+        m.ticks(16)
+        if m.ov_slot(s["OV_FX"])[0]:
+            fails.append("sparks do not vanish")
+
+        # second heavy crash: patience 0 -> the passenger gets out unpaid
+        # (inverted LCD polarity: sparks and runner inverted, too)
+        m.tap("i")
+        m.ticks(70)
+        crash(0x700)
+        if m.r8("g_state") != st["ST_BAIL_OUT"] or m.r16("fare") or m.r16("bonus") \
+                or m.r16("account") != acc or m.r16("rides") != rides0:
+            fails.append(f"patience 0: no bail-out (state {m.r8('g_state')}, fare "
+                         f"{m.r16('fare')}, account {acc} -> {m.r16('account')})")
+        m.ticks(8)
+        if not msg_ok("MIR REICHT'S! $0") or not bar_ok(0) \
+                or not hud_text(m, data, 3, 72, "    0"):
+            fails.append("patience 0: message / $0 / empty bar not shown")
+
+        def runs_off(label):
+            """The passenger runs off in slot 0, then the search goes on."""
+            bx, by = m.r16("bail_x"), m.r16("bail_y")
+            walk0 = sum(c.seen.get(w, 0) for w in walks)
+            dist, imgs = [], set()
+            for i in range(30):
+                ptr, wb, h, ox, oy = m.ov_slot(0)
+                if m.r8("g_state") != st["ST_BAIL_OUT"]:
+                    break
+                imgs.add(ptr)
+                dist.append(abs(ox + 8 - bx) + abs(oy + 8 - by) * 2.5)
+                if shots and i == 6:
+                    screenshot(m, os.path.join(shots, f"{name}_{label}.png"))
+                m.ticks(8)
+            frames = sum(c.seen.get(w, 0) for w in walks) - walk0
+            print(f"  {label}: {len(dist)} frames, distance {dist[0]:.0f} -> "
+                  f"{dist[-1]:.0f}, walking frames drawn {frames}")
+            if imgs != set(walks) or dist != sorted(dist) or dist[-1] < dist[0] + 40 \
+                    or not frames:
+                fails.append(f"{label}: passenger does not run off ({imgs}, {dist})")
+            m.ticks(16)
+            if m.r8("g_state") != st["ST_WAVING"] or m.ov_slot(0)[0] or not no_arrow():
+                fails.append(f"{label}: not back to searching (state {m.r8('g_state')})")
+            waiting()
+
+        runs_off("bail patience")
+        m.tap("i")
+
+        # time is up -> the passenger gets out unpaid
+        if not board(7):
+            fails.append(f"timeout ride: no boarding (state {m.r8('g_state')})")
+            return
+        m.sync()
+        w16("time_left", 2)
+        t = 0
+        while m.r8("g_state") == st["ST_IN_TAXI"] and t < 400:
+            m.ticks(4)
+            t += 4
+        m.ticks(8)
+        print(f"  timeout after {t} ticks: state {m.r8('g_state')}, fare {m.r16('fare')}")
+        if m.r8("g_state") != st["ST_BAIL_OUT"] or not 120 <= t <= 252 or m.r16("fare") \
+                or m.r16("account") != acc or not msg_ok("ZU SP[T! $0, TSCH]SS"):
+            fails.append(f"timeout: no bail-out (state {m.r8('g_state')}, after {t} ticks)")
+        runs_off("bail timeout")
+        status("bail-outs done")
+
+    crash_rides()
 
 
 def scenario(code, sym, data, cmdline, shots, name):

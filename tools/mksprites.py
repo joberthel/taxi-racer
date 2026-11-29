@@ -10,8 +10,11 @@
     = empty), tested line by line against the tile hit boxes (the shape is
     convex, so each line is one interval).
 
-  - pax_ovl / frame_ovl: byte-aligned overlays (waiting passenger 16x16,
-    target frame 64x32), per byte a (keep = NOT mask, ink) pair, W pairs per line
+  - pax_ovl / frame_ovl / walk1_ovl / walk2_ovl / spark_ovl: byte-aligned
+    overlays (waiting passenger 16x16, target frame 64x32, two walking frames
+    of the passenger running off 16x16, crash sparks 32x12), per byte a
+    (keep = NOT mask, ink) pair, W pairs per line; ovl_end marks the end of
+    the block (inverted as a whole by the game's I key)
   - arrow_gfx: 16 HUD arrows of 48x24 px (6 bytes x 24 lines), direction
     d * 22.5 degrees (0 = east, clockwise), drawn with the LCD aspect;
     entry 16 is blank (no arrow while looking for passengers)
@@ -136,6 +139,58 @@ PAX = [
     "...###..###.....",
     "................",
 ]
+# Passenger running off (bail-out): two walking frames, arms down
+WALK1 = [
+    "................",
+    "......####......",
+    ".....######.....",
+    ".....######.....",
+    "......####......",
+    "....########....",
+    "...##########...",
+    "...##.####.##...",
+    "...##.####.##...",
+    "..##..####..##..",
+    "......####......",
+    ".....##..##.....",
+    "....##....##....",
+    "...##......##...",
+    "..###......###..",
+    "................",
+]
+WALK2 = [
+    "................",
+    "......####......",
+    ".....######.....",
+    ".....######.....",
+    "......####......",
+    "....########....",
+    "...##########...",
+    "...##.####.##...",
+    "...##.####.##...",
+    "...##.####.##...",
+    "......####......",
+    "......##..##....",
+    "......##..##....",
+    "......##..##....",
+    ".....###..###...",
+    "................",
+]
+# Crash sparks around the impact point (centre: column 16, line 6)
+SPARK = [
+    "...............##...............",
+    "...##..........##..........##...",
+    ".....###.......##.......###.....",
+    ".......###............###.......",
+    "................................",
+    "######....................######",
+    "######....................######",
+    "................................",
+    ".......###............###.......",
+    ".....###.......##.......###.....",
+    "...##..........##..........##...",
+    "...............##...............",
+]
 FRM_W, FRM_H = 64, 32
 
 
@@ -259,6 +314,7 @@ ART = {
     "+": "........|..##....|..##....|######..|..##....|..##....|........",
     "$": "..##....|.#####..|##......|.####...|....##..|#####...|..##....",
     "/": ".....##.|....##..|...##...|..##....|.##.....|##......|........",
+    "'": "..##....|..##....|.##.....|........|........|........|........",
 }
 for ch, art in ART.items():
     GLYPHS[ch] = [int(r.replace("#", "1").replace(".", "0"), 2) for r in art.split("|")] + [0]
@@ -290,14 +346,22 @@ def main():
     out.extend(db_lines(masks, W // 8 * 2))
     out += ["", "taxi_span:"]
     out.extend(db_lines(spans, 2 * H))
-    pax = [[1 if c == "#" else 0 for c in r] for r in PAX]
+    art = lambda rows: [[1 if c == "#" else 0 for c in r] for r in rows]
+    pax = art(PAX)
+    assert all(len(r) == 16 for r in WALK1 + WALK2) and len(WALK1) == len(WALK2) == len(PAX)
+    assert all(len(r) == len(SPARK[0]) for r in SPARK)
     out += ["", f"PAX_WB          equ {len(pax[0]) // 8}", f"PAX_H           equ {len(pax)}",
             f"FRM_WB          equ {FRM_W // 8}", f"FRM_H           equ {FRM_H}",
             f"ARW_WB          equ {ARW_W // 8}", f"ARW_H           equ {ARW_H}",
+            f"SPK_WB          equ {len(SPARK[0]) // 8}", f"SPK_H           equ {len(SPARK)}",
             "", "pax_ovl:"]
     out.extend(db_lines(overlay(pax), 4))
     out += ["", "frame_ovl:"]
     out.extend(db_lines(overlay(frame_ink()), 16))
+    for label, img in (("walk1_ovl", WALK1), ("walk2_ovl", WALK2), ("spark_ovl", SPARK)):
+        out += ["", f"{label}:"]
+        out.extend(db_lines(overlay(art(img)), 2 * len(img[0]) // 8))
+    out += ["", "ovl_end:"]
     out += ["", "arrow_gfx:"]
     for d in range(16):
         out.extend(db_lines(arrow(d), 12))
