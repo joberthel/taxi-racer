@@ -14,6 +14,11 @@
 ;    projection onto the heading, shift damping, axis-separated collision
 ;  - INT 08h: PIT channel 0 at 120 Hz, BIOS chaining at 18.2 Hz
 ;  - INT 09h: 128-byte key state array (00h/FFh) + press latch, E0/E1, XT ack
+;  - Game loop: 480 passengers wait (blink) around the city, no arrow ->
+;    boarding when stopped next to one -> drive to one of 32 named destinations (blinking target frame,
+;    16-direction HUD arrow, countdown) -> payout with time bonus
+;  - Overlays (passenger, target frame): byte-aligned, composited into the
+;    tile cache below the taxi; their rectangle is blitted when they change
 ;  - ESC: clean exit (PIT, vectors, video mode, BDA keyboard state)
 ; =============================================================================
 
@@ -106,6 +111,30 @@ RUMBLE_MIN      equ 20h                 ; |v_fwd| above which rough ground rumbl
 
 FRAME_TICKS     equ 8                   ; frame limiter: 120 / 8 = 15 FPS
 
+; Game: passenger state machine
+ST_WAVING       equ 0                   ; passenger waits (blinks) on the sidewalk
+ST_BOARDING     equ 1                   ; taxi stopped next to them: getting in
+ST_IN_TAXI      equ 2                   ; drive to the destination (frame blinks)
+ST_DROPOFF      equ 3                   ; paid, passenger stands at the destination
+NEAR_PX         equ 24                  ; stop within this distance (px / lines)
+SLOW_V          equ 60h                 ; |vx|, |vy| below this = nearly standing
+BOARD_TICKS     equ 60                  ; 0.5 s getting in
+DROP_TICKS      equ 120                 ; 1 s getting out
+NUM_WAIT        equ 480                 ; passengers waiting around the city
+SPAWN_MIN       equ 450                 ; new one this far from the taxi (off screen)
+OV_SLOTS        equ 8                   ; slot 0: target, 1..7: waiting passengers
+DEST_MIN        equ 1500                ; destination: at least this far away
+FARE_BASE       equ 3                   ; fare = 3 + d / 128 dollars
+TIME_BASE       equ 10                  ; time = 10 + d * 3 / 256 seconds
+BLINK_BIT       equ 16                  ; tick bit: toggle every 16 ticks = 3.75 Hz
+MAX_OV_BYTES    equ FRM_WB * FRM_H      ; largest overlay (save-under buffer)
+%define S0(f) (ov_slots + (f) - ov_ptr) ; field f of overlay slot 0
+TEXT_LEN        equ 20                  ; HUD text fields (destination, message)
+
+; HUD arrow position (bytes / scanlines)
+ARW_XB          equ 67
+ARW_Y           equ 64
+
 ; Scancodes (set 1)
 SC_ESC          equ 01h
 SC_I            equ 17h
@@ -124,9 +153,6 @@ SC_PGDN         equ 51h                 ; numpad 3: down-right
 ; HUD text layout (8x8 cells)
 HUD_COL         equ 60                  ; labels
 HUD_VAL         equ 72                  ; values
-
-GLYPH_SPACE     equ 10
-GLYPH_DOT       equ 11
 
 %define AT(row, col) (((row) << 8) | (col))
 
@@ -189,8 +215,11 @@ start:
         mov  word [pos_x], START_X
         mov  word [pos_y], START_Y
         call get_heading
-        mov  byte [vsync_shown], 0FFh  ; force first HUD draw
         mov  byte [modes_dirty], 1
+        mov  byte [arrow_shown], 0FFh   ; force first arrow draw
+        mov  word [lfsr], 0ACE1h
+        call init_overlays
+        call init_passengers
         mov  byte [force_full], 1
 
         ; --- Save video mode, set CGA mode 6 ---
@@ -213,6 +242,7 @@ start:
         mov  [sim_tick], ax
         mov  [frame_tick], ax
         mov  [fps_tick], ax
+        mov  [g_last], ax
 
 ; =============================================================================
 ;  Main loop
@@ -237,12 +267,15 @@ main_loop:
 
         call handle_toggles
         call simulate
+        call game_update
         call update_camera
+        call assign_waiting
 
         call read_timer
         mov  [t0_tick], ax
         mov  [t0_count], bx
         call update_cache
+        call ov_draw_all                ; overlays below the taxi
         call sprite_draw
         call elapsed_tenths
         cmp  ax, [cache_peak]
@@ -260,6 +293,7 @@ main_loop:
         mov  [blit_time], ax
 
         call sprite_restore             ; clean background for the next frame
+        call ov_restore_all             ; (reverse order of drawing)
 
         call update_hud
 
@@ -1419,6 +1453,15 @@ invert_gfx:
 %endrep
         add  si, 2 * SPR_BYTES
         loop .s
+        mov  si, pax_ovl                ; overlays: (keep, ink) pairs
+        mov  cx, PAX_WB * PAX_H + FRM_WB * FRM_H
+.o:     mov  ax, [si]
+        not  al
+        not  ah
+        and  ah, al
+        mov  [si + 1], ah
+        add  si, 2
+        loop .o
         mov  byte [cache_valid], 0
         mov  byte [force_full], 1
         ret
@@ -1548,6 +1591,7 @@ blit_frame:
         cmp  byte [force_full], 0
         jne  .full
 
+        call ov_blit_dirty_all
         mov  ax, [spr_vbx]
         mov  dx, [spr_vy]
         cmp  byte [spr_vis], 0
@@ -1592,7 +1636,8 @@ blit_frame:
         mov  byte [force_full], 0
         call blit_viewport
 
-.store: mov  al, [spr_vis]
+.store: call ov_store_prev_all
+        mov  al, [spr_vis]
         mov  [prev_vis], al
         mov  ax, [spr_vbx]
         mov  [prev_vbx], ax
@@ -1863,13 +1908,14 @@ draw_static_text:
         jmp  .l
 .d:     ret
 
-; AL = glyph (0-9, GLYPH_SPACE, GLYPH_DOT), DH = row, DL = column. ES = VRAM.
+; AL = character (ASCII 32..95), DH = row, DL = column. ES = VRAM.
 draw_glyph:
         PUSHALL
+        sub  al, 32
         xor  ah, ah
         mov  cl, 3
         shl  ax, cl
-        add  ax, glyphs
+        add  ax, font8
         mov  si, ax
         mov  al, dh
         xor  ah, ah
@@ -1902,6 +1948,7 @@ print_field:
 .cv:    xor  dx, dx
         div  bx
         dec  di
+        add  dl, '0'
         mov  [di], dl
         loop .cv
         ; blank leading zeros (keep the units digit)
@@ -1910,9 +1957,9 @@ print_field:
         sub  cl, [si + 3]
         mov  di, numbuf
         jcxz .bd
-.bl:    cmp  byte [di], 0
+.bl:    cmp  byte [di], '0'
         jne  .bd
-        mov  byte [di], GLYPH_SPACE
+        mov  byte [di], ' '
         inc  di
         loop .bl
 .bd:    mov  cl, [si + 2]               ; CX = total characters
@@ -1921,7 +1968,7 @@ print_field:
         mov  bx, cx                     ; one decimal: "nn.n"
         mov  al, [numbuf + bx - 1]
         mov  [numbuf + bx], al
-        mov  byte [numbuf + bx - 1], GLYPH_DOT
+        mov  byte [numbuf + bx - 1], '.'
         inc  cx
 .draw:  mov  dx, [si]                   ; DL = row, DH = column
         xchg dl, dh
@@ -1935,6 +1982,34 @@ print_field:
         inc  bx
         loop .ch
         POPALL
+        ret
+
+; DX = position (DH = row, DL = column), SI = TEXT_LEN characters. ES = VRAM.
+draw_text:
+        PUSHALL
+        mov  cx, TEXT_LEN
+.l:     lodsb
+        call draw_glyph
+        inc  dl
+        loop .l
+        POPALL
+        ret
+
+; Draw HUD arrow AL (0..15) at ARW_XB / ARW_Y. ES = VRAM.
+draw_arrow:
+        mov  ah, ARW_WB * ARW_H
+        mul  ah
+        add  ax, arrow_gfx
+        mov  si, ax
+        mov  bx, ARW_Y * 2
+        mov  dx, ARW_H
+.l:     mov  di, [row_lut + bx]
+        add  di, ARW_XB
+        mov  cx, ARW_WB / 2
+        rep  movsw
+        add  bx, 2
+        dec  dx
+        jnz  .l
         ret
 
 %macro FIELD 4                          ; row, col, digits, decimals
@@ -1956,43 +2031,45 @@ print_field:
 %%o:    call print_at
 %endmacro
 
+%macro SHOWNUM 2                        ; word variable, field
+        mov  ax, [%1]
+        mov  si, %2
+        call print_field
+%endmacro
+
 update_hud:
         mov  ax, VRAM_SEG
         mov  es, ax
 
-        mov  ax, [tick_lo]
-        mov  si, fld_ticks
-        call print_field
-        mov  ax, [pos_x]
-        mov  si, fld_pos_x
-        call print_field
-        mov  ax, [pos_y]
-        mov  si, fld_pos_y
-        call print_field
-        mov  ax, [frame_ticks]
-        mov  si, fld_frame
-        call print_field
-        mov  ax, [v_fwd]                ; px/s = |v_fwd| * 30 / 256
-        call abs_ax
-        mov  cx, 30
-        mul  cx
-        mov  al, ah
-        mov  ah, dl
-        mov  si, fld_speed
-        call print_field
-        mov  al, [theta]
-        xor  ah, ah
-        mov  si, fld_angle
-        call print_field
-        mov  ax, [crashes]
-        mov  si, fld_crash
-        call print_field
+        SHOWNUM account, fld_account
+        SHOWNUM fare, fld_fare
+        SHOWNUM bonus, fld_bonus
+        SHOWNUM time_left, fld_time
+        SHOWNUM rides, fld_rides
 
-        ; once per second: FPS, blit time, cache peak
-        mov  ax, [tick_lo]
+        mov  al, [arrow_dir]
+        cmp  al, [arrow_shown]
+        je   .name
+        mov  [arrow_shown], al
+        call draw_arrow
+.name:  cmp  byte [name_dirty], 0
+        je   .msg
+        mov  byte [name_dirty], 0
+        mov  si, [name_ptr]
+        mov  dx, AT(7, HUD_COL)
+        call draw_text
+.msg:   cmp  byte [msg_dirty], 0
+        je   .sec
+        mov  byte [msg_dirty], 0
+        mov  si, [msg_ptr]
+        mov  dx, AT(11, HUD_COL)
+        call draw_text
+
+        ; once per second: FPS, blit time
+.sec:   mov  ax, [tick_lo]
         sub  ax, [fps_tick]
         cmp  ax, 120
-        jb   .vs
+        jb   .modes
         add  word [fps_tick], 120
         cmp  ax, 240
         jb   .fps
@@ -2005,33 +2082,713 @@ update_hud:
         mov  ax, [blit_time]
         mov  si, fld_blit
         call print_field
-        xor  ax, ax
-        xchg ax, [cache_peak]
-        mov  si, fld_cache
-        call print_field
-
-.vs:    mov  al, [vsync_ok]
-        cmp  al, [vsync_shown]
-        je   .modes
-        mov  [vsync_shown], al
-        mov  si, str_ok
-        test al, al
-        jnz  .vs1
-        mov  si, str_timeout
-.vs1:   mov  dx, AT(13, HUD_VAL)
-        call print_at
 
 .modes: cmp  byte [modes_dirty], 0
         je   .done
         mov  byte [modes_dirty], 0
-        mov  dx, AT(14, HUD_VAL)
+        mov  dx, AT(15, HUD_VAL)
         mov  si, str_cap
         cmp  byte [cap_off], 0
         je   .m2
         mov  si, str_off
 .m2:    call print_at
-        ONOFF inv_mode, 15
+        ONOFF inv_mode, 16
 .done:  ret
+
+; =============================================================================
+;  Game: passengers, destinations, fares
+; =============================================================================
+
+; 16-bit Galois LFSR -> AX (also stirred once per frame). Preserves others.
+lfsr_next:
+        mov  ax, [lfsr]
+        shr  ax, 1
+        jnc  .n
+        xor  ax, 0B400h
+.n:     mov  [lfsr], ax
+        ret
+
+; AX = |a|, BX = |b| -> AX = max + 3 * min / 8 (octant distance). Clobbers BX, CX.
+octant:
+        cmp  ax, bx
+        jae  .m
+        xchg ax, bx
+.m:     mov  cx, bx
+        shl  bx, 1
+        add  bx, cx
+        mov  cl, 3
+        shr  bx, cl
+        add  ax, bx
+        ret
+
+; AX = |dy| in lines -> AX = visual units (* 2.5, the pixel aspect)
+aspect_y:
+        mov  cx, ax
+        shl  ax, 1
+        shr  cx, 1
+        add  ax, cx
+        ret
+
+; AX = x, DX = y -> AX = visual octant distance from the taxi.
+; Preserves BX, SI, DI, BP (clobbers CX, DX).
+dist_taxi:
+        push bx
+        sub  ax, [pos_x]
+        call abs_ax
+        push ax
+        mov  ax, dx
+        sub  ax, [pos_y]
+        call abs_ax
+        call aspect_y
+        pop  bx
+        call octant
+        pop  bx
+        ret
+
+; AX = |minor|, BX = |major| -> DL = 0 (axis), 1 (half diagonal), 2 (diagonal)
+calc_subsector:
+        mov  dx, ax
+        shl  dx, 1
+        shl  dx, 1
+        add  dx, ax          ; 5a
+        cmp  dx, bx          ; 5a < b  (< 11,31°)
+        jb   .s0
+        mov  dx, ax
+        shl  dx, 1
+        add  dx, ax          ; 3a
+        mov  cx, bx
+        shl  cx, 1           ; 2b
+        cmp  dx, cx          ; 3a < 2b (< 33,69°)
+        jb   .s1
+        mov  dl, 2
+        ret
+.s0:    xor  dl, dl
+        ret
+.s1:    mov  dl, 1
+        ret
+
+; Vector taxi -> target: arrow direction (0 = east, clockwise, 16 steps,
+; division-free) and the "near" flag (octant distance in px / lines).
+target_vec:
+        mov  ax, [tgt_x]
+        sub  ax, [pos_x]
+        mov  [t_dx], ax
+        mov  ax, [tgt_y]
+        sub  ax, [pos_y]
+        mov  [t_dy], ax
+        ; near: max(|dx|, |dy|) + 3/8 min <= NEAR_PX, in screen px / lines
+        call abs_ax
+        mov  bx, ax
+        mov  ax, [t_dx]
+        call abs_ax
+        call octant
+        cmp  ax, NEAR_PX
+        mov  al, 0
+        ja   .far
+        inc  al
+.far:   mov  [t_near], al
+        ; direction: angle within the quadrant in 22.5 degree steps (0..4)
+        mov  ax, [t_dy]
+        call abs_ax
+        call aspect_y
+        mov  bx, ax                     ; BX = |dy| visual
+        mov  ax, [t_dx]
+        call abs_ax                     ; AX = |dx|
+        cmp  ax, bx
+        jb   .ymaj
+        xchg ax, bx                     ; minor = |dy|, major = |dx|
+        call calc_subsector             ; DL = angle from the x axis
+        jmp  .quad
+.ymaj:  call calc_subsector             ; minor = |dx|, major = |dy|
+        neg  dl
+        add  dl, 4                      ; angle from the x axis = 4 - sub
+.quad:  cmp  word [t_dx], 0
+        jge  .xp
+        neg  dl                         ; west half: 8 - a (S) / 8 + a (N)
+        cmp  word [t_dy], 0
+        jge  .w
+        neg  dl
+.w:     add  dl, 8
+        jmp  .st
+.xp:    cmp  word [t_dy], 0
+        jge  .st
+        neg  dl                         ; north-east: 16 - a
+.st:    and  dl, 15
+        mov  [arrow_dir], dl
+        ret
+
+; One more waiting passenger: a random free pickup spot at least SPAWN_MIN
+; from the taxi (so nobody pops up on screen). About half the spots are
+; free, so this takes a few tries. Preserves all registers.
+spawn_one:
+        PUSHALL
+.t:     call lfsr_next
+        and  ax, NUM_PICKUP - 1
+        mov  di, ax
+        cmp  byte [spot_busy + di], 0
+        jne  .t
+        call pickup_xy
+        call dist_taxi
+        cmp  ax, SPAWN_MIN
+        jb   .t
+        mov  byte [spot_busy + di], 1
+        POPALL
+        ret
+
+; AX = pickup index -> AX = x, DX = y. Preserves the others.
+pickup_xy:
+        push bx
+        mov  bx, ax
+        shl  bx, 1
+        shl  bx, 1
+        mov  ax, [pickup_pos + bx]
+        mov  dx, [pickup_pos + bx + 2]
+        pop  bx
+        ret
+
+init_passengers:
+        mov  cx, NUM_WAIT
+.s:     call spawn_one
+        loop .s
+        ; fall through
+; Look for passengers again: no arrow, no destination
+start_search:
+        mov  byte [g_state], ST_WAVING
+        mov  word [time_left], 0
+        mov  word [fare], 0
+        mov  word [name_ptr], str_search
+        mov  byte [name_dirty], 1
+        mov  si, msg_wave
+        jmp  set_msg
+
+; AX = x, DX = y -> CF = 1 if the taxi is within NEAR_PX (octant distance
+; in screen px / lines). Preserves BX, SI, DI, BP.
+near_xy:
+        push bx
+        sub  ax, [pos_x]
+        call abs_ax
+        mov  bx, ax
+        mov  ax, dx
+        sub  ax, [pos_y]
+        call abs_ax
+        call octant
+        pop  bx
+        cmp  ax, NEAR_PX + 1
+        ret
+
+; Passenger in: a random destination >= DEST_MIN away, fare and time.
+pick_dest:
+        mov  cx, 32
+.t:     push cx
+        call lfsr_next
+        and  ax, NUM_DEST - 1
+        mov  bx, ax
+        shl  bx, 1
+        shl  bx, 1
+        mov  ax, [dest_pos + bx]
+        mov  dx, [dest_pos + bx + 2]
+        call dist_taxi
+        pop  cx
+        cmp  ax, DEST_MIN
+        jae  .ok
+        loop .t
+.ok:    push ax
+        mov  ax, [dest_pos + bx]
+        mov  [tgt_x], ax
+        mov  ax, [dest_pos + bx + 2]
+        mov  [tgt_y], ax
+        shr  bx, 1                      ; name = dest_name + i * 20
+        shr  bx, 1
+        mov  ax, bx
+        mov  cl, 2
+        shl  ax, cl
+        add  ax, bx
+        shl  ax, cl                     ; i * 20
+        add  ax, dest_name
+        mov  [name_ptr], ax
+        mov  byte [name_dirty], 1
+        pop  ax                         ; AX = distance
+        mov  cl, 7
+        mov  bx, ax
+        shr  bx, cl
+        add  bx, FARE_BASE
+        mov  [fare], bx
+        mov  bx, ax                     ; time = base + d/128 + d/256
+        shr  bx, cl
+        shr  ax, cl
+        shr  ax, 1
+        add  ax, bx
+        add  ax, TIME_BASE
+        mov  [time_left], ax
+        mov  word [sec_acc], 0
+        mov  si, msg_drive
+        ; fall through
+; SI = message (TEXT_LEN characters)
+set_msg:
+        mov  [msg_ptr], si
+        mov  byte [msg_dirty], 1
+        ret
+
+; CF = 1 if the taxi is nearly standing
+is_slow:
+        mov  ax, [vx]
+        call abs_ax
+        cmp  ax, SLOW_V
+        jae  .no
+        mov  ax, [vy]
+        call abs_ax
+        cmp  ax, SLOW_V
+        jae  .no
+        stc
+        ret
+.no:    clc
+        ret
+
+; Overlay = passenger standing at the target point (AL = 1: show)
+show_pax:
+        mov  word [S0(ov_ptr)], 0
+        test al, al
+        jz   .r
+        mov  ax, [tgt_x]
+        sub  ax, PAX_WB * 4
+        mov  [S0(ov_x)], ax
+        mov  ax, [tgt_y]
+        sub  ax, PAX_H / 2
+        mov  [S0(ov_y)], ax
+        mov  word [S0(ov_ptr)], pax_ovl
+        mov  byte [S0(ov_wb)], PAX_WB
+        mov  byte [S0(ov_h)], PAX_H
+.r:     ret
+
+; Once per frame: advance the passenger state machine.
+game_update:
+        call lfsr_next
+        mov  ax, [tick_lo]
+        mov  bx, ax
+        sub  ax, [g_last]
+        mov  [g_last], bx
+        mov  [g_dt], ax
+        xor  al, al                     ; blink phase
+        test byte [tick_lo], BLINK_BIT
+        jz   .ph
+        inc  al
+.ph:    mov  [g_blink], al
+        cmp  byte [g_state], ST_WAVING
+        je   .waving
+        call target_vec
+
+        mov  al, [g_state]
+        cmp  al, ST_WAVING
+        je   .waving
+        cmp  al, ST_BOARDING
+        je   .boarding
+        cmp  al, ST_IN_TAXI
+        je   .in_taxi
+
+        ; --- DROPOFF: passenger stands at the destination, then the next one ---
+        mov  al, 1
+        call show_pax
+        mov  ax, [g_dt]
+        sub  [g_timer], ax
+        jg   .r
+        jmp  start_search
+
+        ; --- WAVING: no arrow; stop next to one of the visible passengers ---
+.waving:
+        mov  byte [arrow_dir], 16
+        xor  al, al                     ; (they are drawn by assign_waiting)
+        call show_pax
+        call is_slow
+        jnc  .r
+        xor  si, si
+.v:     cmp  si, [vis_n]
+        jae  .r
+        mov  bx, si
+        shl  bx, 1
+        mov  bx, [vis_list + bx]        ; BX = pickup spot
+        mov  ax, bx
+        call pickup_xy
+        push ax
+        push dx
+        call near_xy
+        pop  dx
+        pop  ax
+        jc   .board
+        inc  si
+        jmp  .v
+.board: mov  [g_slot], bx
+        mov  [tgt_x], ax
+        mov  [tgt_y], dx
+        mov  byte [g_state], ST_BOARDING
+        mov  word [g_timer], BOARD_TICKS
+        mov  si, msg_board
+        jmp  set_msg
+
+.boarding:
+        mov  al, 1
+        call show_pax
+        mov  ax, [g_dt]
+        sub  [g_timer], ax
+        jg   .r
+        mov  byte [g_state], ST_IN_TAXI
+        mov  word [bonus], 0
+        call spawn_one                  ; a new passenger waits elsewhere
+        mov  bx, [g_slot]
+        mov  byte [spot_busy + bx], 0
+        jmp  pick_dest
+
+.in_taxi:
+        ; countdown in whole seconds
+        mov  ax, [g_dt]
+        add  ax, [sec_acc]
+.sec:   cmp  ax, 120
+        jb   .s2
+        sub  ax, 120
+        cmp  word [time_left], 0
+        je   .sec
+        dec  word [time_left]
+        jnz  .sec
+        push ax
+        mov  si, msg_late
+        call set_msg
+        pop  ax
+        jmp  .sec
+.s2:    mov  [sec_acc], ax
+        ; blinking target frame around the destination
+        mov  word [S0(ov_ptr)], 0
+        cmp  byte [g_blink], 0
+        je   .arr
+        mov  ax, [tgt_x]
+        sub  ax, FRM_WB * 4
+        mov  [S0(ov_x)], ax
+        mov  ax, [tgt_y]
+        sub  ax, FRM_H / 2
+        mov  [S0(ov_y)], ax
+        mov  word [S0(ov_ptr)], frame_ovl
+        mov  byte [S0(ov_wb)], FRM_WB
+        mov  byte [S0(ov_h)], FRM_H
+.arr:   cmp  byte [t_near], 0
+        je   .r
+        call is_slow
+        jnc  .r
+        ; arrived: fare + 1 dollar per second left
+        mov  ax, [time_left]
+        mov  [bonus], ax
+        add  ax, [fare]
+        add  [account], ax
+        inc  word [rides]
+        mov  byte [g_state], ST_DROPOFF
+        mov  word [g_timer], DROP_TICKS
+        mov  word [name_ptr], str_none
+        mov  byte [name_dirty], 1
+        mov  si, msg_paid
+        jmp  set_msg
+.r:     ret
+
+; =============================================================================
+;  Overlays: byte-aligned AND/OR images composited into the tile cache
+;  (before the taxi, restored after it). Drawn only when fully inside the
+;  viewport, like the taxi.
+; =============================================================================
+ov_draw:
+        mov  byte [ov_vis], 0
+        mov  si, [ov_ptr]
+        test si, si
+        jz   .out
+        mov  ax, [ov_x]
+        mov  cl, 3
+        shr  ax, cl
+        mov  bx, ax                     ; BX = world byte column
+        mov  dx, [cam_x]
+        shr  dx, cl
+        sub  ax, dx
+        mov  cl, [ov_wb]
+        xor  ch, ch
+        mov  dx, VP_WB
+        sub  dx, cx
+        cmp  ax, dx
+        ja   .out                       ; (unsigned: also left of the viewport)
+        mov  [ov_vbx], ax
+        mov  ax, [ov_y]
+        mov  dx, ax
+        sub  dx, [cam_y]
+        mov  cl, [ov_h]
+        mov  di, VP_H
+        sub  di, cx
+        cmp  dx, di
+        ja   .out
+        mov  [ov_vy], dx
+        mov  cl, CACHE_LINES            ; ring line -> byte offset
+        div  cl
+        mov  al, ah
+        xor  ah, ah
+        mov  cx, CACHE_PITCH
+        mul  cx
+        mov  [ov_di], ax
+        mov  ax, bx                     ; ring column of the first byte
+        mov  cl, CACHE_PITCH
+        div  cl
+        mov  al, ah
+        xor  ah, ah
+        mov  [ov_col], ax
+
+        mov  byte [ov_vis], 1
+        mov  es, [cache_seg]
+        mov  di, [ov_di]
+        mov  bp, [ov_savep]
+        mov  al, [ov_h]
+        mov  [ov_n], al
+.line:  mov  bx, [ov_col]
+        mov  cl, [ov_wb]
+        xor  ch, ch
+.b:     lodsw                           ; AL = keep, AH = ink
+        mov  dl, [es:di + bx]
+        mov  [bp], dl
+        inc  bp
+        and  dl, al
+        or   dl, ah
+        mov  [es:di + bx], dl
+        inc  bx
+        cmp  bx, CACHE_PITCH
+        jb   .c
+        xor  bx, bx
+.c:     loop .b
+        add  di, CACHE_PITCH
+        cmp  di, CACHE_BYTES
+        jb   .nw
+        sub  di, CACHE_BYTES
+.nw:    dec  byte [ov_n]
+        jnz  .line
+.out:   ret
+
+ov_restore:
+        cmp  byte [ov_vis], 0
+        jne  .go
+        ret
+.go:    mov  es, [cache_seg]
+        mov  di, [ov_di]
+        mov  si, [ov_savep]
+        mov  al, [ov_h]
+        mov  [ov_n], al
+.line:  mov  bx, [ov_col]
+        mov  cl, [ov_wb]
+        xor  ch, ch
+.b:     lodsb
+        mov  [es:di + bx], al
+        inc  bx
+        cmp  bx, CACHE_PITCH
+        jb   .c
+        xor  bx, bx
+.c:     loop .b
+        add  di, CACHE_PITCH
+        cmp  di, CACHE_BYTES
+        jb   .nw
+        sub  di, CACHE_BYTES
+.nw:    dec  byte [ov_n]
+        jnz  .line
+        ret
+
+
+; --- Overlay slots ------------------------------------------------------------
+; AL = slot -> SI = its record. Clobbers AX.
+ov_rec:
+        mov  ah, OV_SIZE
+        mul  ah
+        add  ax, ov_slots
+        mov  si, ax
+        ret
+
+; AL = slot -> working set
+ov_load:
+        push ds
+        pop  es
+        call ov_rec
+        mov  di, ov_ptr
+        mov  cx, OV_SIZE / 2
+        rep  movsw
+        ret
+
+; working set -> slot [ov_k]
+ov_store:
+        push ds
+        pop  es
+        mov  al, [ov_k]
+        call ov_rec
+        mov  di, si
+        mov  si, ov_ptr
+        mov  cx, OV_SIZE / 2
+        rep  movsw
+        ret
+
+; Run %1 for every slot (%2 = 1: forward, store back; 0: backward, read only)
+%macro OV_EACH 2
+%if %2
+        mov  byte [ov_k], 0
+%%l:    mov  al, [ov_k]
+        call ov_load
+        call %1
+        call ov_store
+        inc  byte [ov_k]
+        cmp  byte [ov_k], OV_SLOTS
+        jb   %%l
+%else
+        mov  byte [ov_k], OV_SLOTS - 1
+%%l:    mov  al, [ov_k]
+        call ov_load
+        call %1
+        dec  byte [ov_k]
+        jns  %%l
+%endif
+        ret
+%endmacro
+
+ov_draw_all:            OV_EACH ov_draw, 1
+ov_restore_all:         OV_EACH ov_restore, 0
+ov_blit_dirty_all:      OV_EACH ov_blit_dirty, 0
+ov_store_prev_all:      OV_EACH ov_store_prev, 1
+
+init_overlays:
+        mov  dx, ov_save0
+        mov  byte [ov_k], 0
+.l:     mov  al, [ov_k]
+        call ov_rec
+        mov  [si + ov_savep - ov_ptr], dx
+        cmp  byte [ov_k], 0
+        mov  ax, PAX_WB * PAX_H
+        jne  .w
+        mov  ax, MAX_OV_BYTES
+.w:     add  dx, ax
+        inc  byte [ov_k]
+        cmp  byte [ov_k], OV_SLOTS
+        jb   .l
+        ret
+
+; Waiting passengers fully inside the viewport -> vis_list (at most
+; OV_SLOTS - 1; checked for boarding next frame) and, in the light blink
+; phase, overlay slots 1..7. The one getting in is drawn steady in slot 0.
+; Only the spots of the metatile rows the viewport touches are scanned.
+assign_waiting:
+        mov  word [vis_n], 0
+        mov  bx, [cam_y]
+        mov  cl, 6
+        shr  bx, cl
+        shl  bx, 1
+        mov  bp, [pickup_row + bx]      ; BP = first spot
+        mov  bx, [cam_y]
+        add  bx, VP_H + 63
+        shr  bx, cl
+        cmp  bx, MAP_BLOCKS
+        jbe  .r1
+        mov  bx, MAP_BLOCKS
+.r1:    shl  bx, 1
+        mov  bx, [pickup_row + bx]
+        mov  [w_end], bx                ; end of the scan
+.p:     cmp  bp, [w_end]
+        jae  .fill
+        cmp  byte [spot_busy + bp], 0
+        je   .next
+        cmp  byte [g_state], ST_BOARDING
+        jne  .p1
+        cmp  bp, [g_slot]               ; (drawn steady in slot 0)
+        je   .next
+.p1:    mov  ax, bp
+        call pickup_xy
+        sub  ax, PAX_WB * 4
+        sub  ax, [cam_x]
+        cmp  ax, VP_W - PAX_WB * 8
+        ja   .next
+        sub  dx, PAX_H / 2
+        sub  dx, [cam_y]
+        cmp  dx, VP_H - PAX_H
+        ja   .next
+        mov  bx, [vis_n]
+        shl  bx, 1
+        mov  [vis_list + bx], bp
+        shr  bx, 1
+        inc  bx
+        mov  [vis_n], bx
+        cmp  bx, OV_SLOTS - 1
+        jae  .fill
+.next:  inc  bp
+        jmp  .p
+
+.fill:  mov  byte [ov_k], 1
+.f:     mov  al, [ov_k]
+        call ov_rec                     ; SI = slot record
+        mov  word [si], 0
+        cmp  byte [g_blink], 0
+        je   .fn
+        mov  bl, [ov_k]
+        dec  bl
+        xor  bh, bh
+        cmp  bx, [vis_n]
+        jae  .fn
+        shl  bx, 1
+        mov  ax, [vis_list + bx]
+        call pickup_xy
+        sub  ax, PAX_WB * 4
+        sub  dx, PAX_H / 2
+        mov  [si + ov_x - ov_ptr], ax
+        mov  [si + ov_y - ov_ptr], dx
+        mov  word [si], pax_ovl
+        mov  byte [si + ov_wb - ov_ptr], PAX_WB
+        mov  byte [si + ov_h - ov_ptr], PAX_H
+.fn:    inc  byte [ov_k]
+        cmp  byte [ov_k], OV_SLOTS
+        jb   .f
+        ret
+
+; Camera unchanged: blit the overlay's old and new rectangle if it appeared,
+; vanished, moved or changed its image.
+ov_blit_dirty:
+        mov  al, [ov_vis]
+        cmp  al, [ovp_vis]
+        jne  .chg
+        test al, al
+        jz   .r
+        mov  ax, [ov_vbx]
+        cmp  ax, [ovp_vbx]
+        jne  .chg
+        mov  ax, [ov_vy]
+        cmp  ax, [ovp_vy]
+        jne  .chg
+        mov  ax, [ov_ptr]
+        cmp  ax, [ovp_ptr]
+        jne  .chg
+.r:     ret
+.chg:   cmp  byte [ovp_vis], 0
+        je   .new
+        mov  ax, [ovp_vbx]
+        mov  dx, [ovp_vy]
+        mov  cl, [ovp_wb]
+        xor  ch, ch
+        mov  bl, [ovp_h]
+        xor  bh, bh
+        call blit_rect
+.new:   cmp  byte [ov_vis], 0
+        je   .r
+        mov  ax, [ov_vbx]
+        mov  dx, [ov_vy]
+        mov  cl, [ov_wb]
+        xor  ch, ch
+        mov  bl, [ov_h]
+        xor  bh, bh
+        jmp  blit_rect
+
+ov_store_prev:
+        mov  al, [ov_vis]
+        mov  [ovp_vis], al
+        mov  ax, [ov_vbx]
+        mov  [ovp_vbx], ax
+        mov  ax, [ov_vy]
+        mov  [ovp_vy], ax
+        mov  ax, [ov_ptr]
+        mov  [ovp_ptr], ax
+        mov  al, [ov_wb]
+        mov  [ovp_wb], al
+        mov  al, [ov_h]
+        mov  [ovp_h], al
+        ret
 
 ; =============================================================================
 ;  Data
@@ -2046,30 +2803,13 @@ pit_accum       dw 0
 kb_e0           db 0
 kb_skip         db 0
 
-; 8x8 digits 0-9, space, dot
-glyphs  db 07Ch, 0C6h, 0CEh, 0DEh, 0F6h, 0E6h, 07Ch, 000h
-        db 030h, 070h, 030h, 030h, 030h, 030h, 0FCh, 000h
-        db 078h, 0CCh, 00Ch, 038h, 060h, 0CCh, 0FCh, 000h
-        db 078h, 0CCh, 00Ch, 038h, 00Ch, 0CCh, 078h, 000h
-        db 01Ch, 03Ch, 06Ch, 0CCh, 0FEh, 00Ch, 01Eh, 000h
-        db 0FCh, 0C0h, 0F8h, 00Ch, 00Ch, 0CCh, 078h, 000h
-        db 038h, 060h, 0C0h, 0F8h, 0CCh, 0CCh, 078h, 000h
-        db 0FCh, 0CCh, 00Ch, 018h, 030h, 030h, 030h, 000h
-        db 078h, 0CCh, 0CCh, 078h, 0CCh, 0CCh, 078h, 000h
-        db 078h, 0CCh, 0CCh, 07Ch, 00Ch, 018h, 070h, 000h
-        db 000h, 000h, 000h, 000h, 000h, 000h, 000h, 000h
-        db 000h, 000h, 000h, 000h, 000h, 030h, 030h, 000h
-
-fld_ticks:      FIELD 3, HUD_VAL, 5, 0
-fld_fps:        FIELD 4, HUD_VAL, 3, 0
-fld_frame:      FIELD 5, HUD_VAL, 3, 0
-fld_blit:       FIELD 6, HUD_VAL, 4, 1
-fld_cache:      FIELD 7, HUD_VAL, 4, 1
-fld_pos_x:      FIELD 8, HUD_VAL, 5, 0
-fld_pos_y:      FIELD 9, HUD_VAL, 5, 0
-fld_speed:      FIELD 10, HUD_VAL, 5, 0
-fld_angle:      FIELD 11, HUD_VAL, 3, 0
-fld_crash:      FIELD 12, HUD_VAL, 5, 0
+fld_account:    FIELD 2, HUD_VAL, 5, 0
+fld_fare:       FIELD 3, HUD_VAL, 5, 0
+fld_bonus:      FIELD 4, HUD_VAL, 5, 0
+fld_time:       FIELD 5, HUD_VAL, 5, 0
+fld_rides:      FIELD 6, HUD_VAL, 5, 0
+fld_fps:        FIELD 13, HUD_VAL, 3, 0
+fld_blit:       FIELD 14, HUD_VAL, 4, 1
 
 ; Position offsets (x, y) tried when a rotation would touch a wall
 nudges          db 0, 0,  0, -1,  0, 1,  -2, 0,  2, 0,  0, -2,  0, 2
@@ -2077,36 +2817,42 @@ nudges          db 0, 0,  0, -1,  0, 1,  -2, 0,  2, 0,  0, -2,  0, 2
                 db -4, -2,  4, -2,  -4, 2,  4, 2
 NUM_NUDGES      equ ($ - nudges) / 2
 
+; HUD texts in the game font (upper case; '[' = Ä, '\' = Ö, ']' = Ü)
+%macro TEXT 1
+%%s:    db %1
+        times TEXT_LEN - ($ - %%s) db ' '
+%endmacro
+str_search:     TEXT 'FAHRGAST SUCHEN'
+str_none:       TEXT '-'
+msg_wave:       TEXT 'WER WINKT DA?'
+msg_board:      TEXT 'GAST STEIGT EIN...'
+msg_drive:      TEXT 'BITTE ZUM ZIEL!'
+msg_late:       TEXT 'ZU SP[T! KEIN BONUS'
+msg_paid:       TEXT 'DANKE! BEZAHLT.'
+
 msg_mem_error   db 'TAXI: Nicht genug Speicher.', 13, 10, '$'
-str_ok          db 'OK     ', 0
-str_timeout     db 'TIMEOUT', 0
 str_cap         db '15   ', 0
 str_off         db 'aus  ', 0
 str_on          db 'an   ', 0
 
 static_text:
         db 0,  HUD_COL, 'TAXI RACER', 0
-        db 1,  HUD_COL, 'Fahrtest', 0
-        db 3,  HUD_COL, 'Ticks 120 Hz', 0
-        db 4,  HUD_COL, 'FPS', 0
-        db 5,  HUD_COL, 'Ticks/Frame', 0
-        db 6,  HUD_COL, 'Blit ms', 0
-        db 7,  HUD_COL, 'Cache max', 0
-        db 8,  HUD_COL, 'Taxi X', 0
-        db 9,  HUD_COL, 'Taxi Y', 0
-        db 10, HUD_COL, 'Tempo px/s', 0
-        db 11, HUD_COL, 'Winkel', 0
-        db 12, HUD_COL, 'Crashs', 0
-        db 13, HUD_COL, 'VSync 3DAh', 0
-        db 14, HUD_COL, 'FPS-Limit', 0
-        db 15, HUD_COL, 'Invers', 0
-        db 19, HUD_COL, 'Pfeile  Fahren', 0
-        db 20, HUD_COL, 'Strg/Leer Drift', 0
-        db 21, HUD_COL, 'I Invers', 0
-        db 22, HUD_COL, 'F FPS-Limit', 0
-        db 23, HUD_COL, 'ESC     Ende', 0
-        db 23, 2,  'Hoch Gas, Runter Bremse/Rueckwaerts', 0
-        db 24, 2,  'Strg oder Leertaste: Handbremse zum Driften', 0
+        db 2,  HUD_COL, 'Konto  $', 0
+        db 3,  HUD_COL, 'Preis  $', 0
+        db 4,  HUD_COL, 'Bonus  $', 0
+        db 5,  HUD_COL, 'Zeit   s', 0
+        db 6,  HUD_COL, 'Fahrten', 0
+        db 13, HUD_COL, 'FPS', 0
+        db 14, HUD_COL, 'Blit ms', 0
+        db 15, HUD_COL, 'FPS-Limit', 0
+        db 16, HUD_COL, 'Invers', 0
+        db 18, HUD_COL, 'Pfeile  Fahren', 0
+        db 19, HUD_COL, 'Strg/Leer Drift', 0
+        db 20, HUD_COL, 'I Invers', 0
+        db 21, HUD_COL, 'F FPS-Limit', 0
+        db 22, HUD_COL, 'ESC     Ende', 0
+        db 23, 2,  'Winkenden Fahrgast abholen: daneben anhalten.', 0
+        db 24, 2,  'Am Ziel im blinkenden Rahmen anhalten.', 0
         db 0FFh
 
 %include "city.inc"
@@ -2201,7 +2947,62 @@ cap_off         resb 1
 inv_mode        resb 1
 modes_dirty     resb 1
 vsync_ok        resb 1
-vsync_shown     resb 1
+g_state         resb 1                  ; ST_*
+g_blink         resb 1                  ; blink phase (0 / 1)
+
+t_near          resb 1                  ; taxi within NEAR_PX of the target
+arrow_dir       resb 1                  ; 0..15, 0 = east, clockwise
+arrow_shown     resb 1
+name_dirty      resb 1
+msg_dirty       resb 1
+        ALIGNB 2
+lfsr            resw 1
+g_slot          resw 1                  ; spot of the passenger getting in
+vis_n           resw 1
+vis_list        resw OV_SLOTS - 1       ; waiting passengers inside the viewport
+w_end           resw 1
+g_last          resw 1                  ; tick of the last game update
+g_dt            resw 1                  ; ticks since then
+g_timer         resw 1                  ; state timer (ticks)
+sec_acc         resw 1                  ; ticks towards the next second
+tgt_x           resw 1                  ; passenger / destination point
+tgt_y           resw 1
+t_dx            resw 1                  ; target - taxi
+t_dy            resw 1
+fare            resw 1                  ; dollars
+time_left       resw 1                  ; seconds
+bonus           resw 1                  ; time bonus of the last ride
+account         resw 1
+rides           resw 1
+name_ptr        resw 1
+msg_ptr         resw 1
+        ALIGNB 2
+; Overlay working set: ov_load copies a slot here, ov_store copies it back
+ov_ptr          resw 1                  ; overlay image (0 = none)
+ov_x            resw 1                  ; world px (multiple of 8), line
+ov_y            resw 1
+ov_vbx          resw 1                  ; viewport byte column / line
+ov_vy           resw 1
+ov_di           resw 1                  ; cache offset of the first line
+ov_col          resw 1                  ; ring column of the first byte
+ov_savep        resw 1                  ; save-under buffer of the slot
+ovp_ptr         resw 1                  ; ... state of the previous frame
+ovp_vbx         resw 1
+ovp_vy          resw 1
+ov_wb           resb 1                  ; width in bytes, height
+ov_h            resb 1
+ov_vis          resb 1                  ; composited this frame
+ovp_vis         resb 1
+ovp_wb          resb 1
+ovp_h           resb 1
+ov_end:
+OV_SIZE         equ ov_end - ov_ptr
+ov_n            resb 1
+ov_k            resb 1                  ; slot loop counter
+ov_slots        resb OV_SIZE * OV_SLOTS
+ov_save0        resb MAX_OV_BYTES           ; slot 0, then slots 1..7 (init_overlays)
+ov_savew        resb PAX_WB * PAX_H * (OV_SLOTS - 1)
+spot_busy       resb NUM_PICKUP         ; 1 = a passenger waits at this spot
         ALIGNB 2
 taxi_gfx        resb SPR_ANGLES * SPR_SHIFTS * SPR_FRAME        ; 12 KB
 stack_bottom:

@@ -9,6 +9,7 @@ plus per tile an attribute byte and 16 per-line collision spans (tile_hit).
 
 Usage: mkcity.py <output.inc> [preview.png] [--map city.png]
 """
+import math
 import random
 import sys
 
@@ -1373,6 +1374,102 @@ for cy in range(MAP):
             place_meta(cx, cy, [[T(n) for n in r] for r in rows])
 
 
+# --- Destinations and pickup spots ------------------------------------------------
+# Plain sidewalk tiles next to a road tile. 32 named destinations (the
+# landmarks plus spread-out addresses) and 1024 pickup spots where waiting
+# passengers may stand (no two on neighbouring tiles), sorted by line with a
+# start index per metatile row (pickup_row) so the game only scans the spots
+# near the viewport. Points are tile centres in world px / lines.
+NUM_DEST, NUM_PICKUP = 32, 1024
+NAME_LEN = 20
+
+
+def world_tile(tx, ty):
+    if not (0 <= tx < MAP * 4 and 0 <= ty < MAP * 4):
+        return None
+    return metatiles[meta_names[grid[(ty // 4) * MAP + tx // 4]]][(ty & 3) * 4 + (tx & 3)]
+
+
+def curb_tiles():
+    out = []
+    for ty in range(4, MAP * 4 - 4):
+        for tx in range(4, MAP * 4 - 4):
+            t = world_tile(tx, ty)
+            if tiles[t][2] != WALK:
+                continue
+            if any(tiles[world_tile(tx + dx, ty + dy)][2] & ROAD
+                   for dx, dy in ((0, -1), (0, 1))):
+                out.append((tx, ty))
+    return out
+
+
+def tdist(a, b):                         # visual distance in px
+    return math.hypot((a[0] - b[0]) * TW, (a[1] - b[1]) * TH * YS)
+
+
+DEST_NAMES = [
+    "RATHAUS", "HAUPTPOST", "KINO ROYAL", "MUSEUM", "STADTTHEATER", "OPERNHAUS",
+    "BIBLIOTHEK", "GYMNASIUM", "UNIVERSIT[T", "TIERPARK", "HALLENBAD", "HOTEL ADLER",
+    "CAFE ZENTRAL", "PIZZERIA ROMA", "B[CKEREI", "POLIZEI", "FEUERWACHE", "APOTHEKE",
+    "KAUFHAUS", "SPARKASSE", "BRAUEREI", "TANKSTELLE", "FERNSEHTURM", "BUSBAHNHOF",
+    "MESSEHALLE", "AMTSGERICHT"]
+# '[' = Ä, '\\' = Ö, ']' = Ü in the game font (ASCII 91..93)
+LANDMARK_NAMES = {"HOSPITAL": "KRANKENHAUS", "STATION": "HAUPTBAHNHOF",
+                  "STADIUM": "STADION", "CHURCH": "STADTKIRCHE",
+                  "PLAZA": "MARKTPLATZ", "HARBOUR": "HAFEN"}
+LANDMARK_SIZE = {"HOSPITAL": (5, 2), "STATION": (3, 2), "STADIUM": (5, 5),
+                 "CHURCH": (2, 2), "PLAZA": (2, 2), "HARBOUR": (1, 1)}
+
+curbs = curb_tiles()
+dests = []                               # (name, (tx, ty))
+for lm, name in LANDMARK_NAMES.items():
+    cx, cy = LANDMARKS[lm]
+    w, h = LANDMARK_SIZE[lm]
+    centre = (cx * 4 + w * 2, cy * 4 + h * 2)
+    dests.append((name, min(curbs, key=lambda c: tdist(c, centre))))
+
+
+def spread(n, taken):
+    """Farthest-point sampling: n curb tiles far from each other and from
+    the taken ones (deterministic)."""
+    pts = list(taken)
+    out = []
+    pool = sorted(curbs)
+    best = {c: min((tdist(c, p) for p in pts), default=1e9) for c in pool}
+    first = not pts
+    for _ in range(n):
+        c = rng.choice(pool) if first else max(pool, key=lambda c: (best[c], c))
+        first = False
+        out.append(c)
+        for q in pool:
+            best[q] = min(best[q], tdist(q, c))
+    return out
+
+
+for name, c in zip(DEST_NAMES, spread(NUM_DEST - len(dests), [p for _, p in dests])):
+    dests.append((name, c))
+def scatter(n, taken):
+    """n random curb tiles, none next to another or to a taken one."""
+    pool = sorted(curbs)
+    rng.shuffle(pool)
+    used = set(taken)
+    out = []
+    for tx, ty in pool:
+        if any((tx + dx, ty + dy) in used for dx in (-1, 0, 1) for dy in (-1, 0, 1)):
+            continue
+        used.add((tx, ty))
+        out.append((tx, ty))
+        if len(out) == n:
+            return out
+    raise AssertionError(f"only {len(out)} pickup spots")
+
+
+pickups = sorted(scatter(NUM_PICKUP, [p for _, p in dests]), key=lambda c: (c[1], c[0]))
+pickup_row = [next((i for i, (_, ty) in enumerate(pickups) if ty // 4 >= r), NUM_PICKUP)
+              for r in range(MAP + 1)]
+assert len(dests) == NUM_DEST and all(len(n) <= NAME_LEN for n, _ in dests)
+
+
 def render(x0, y0, w, h):
     """Renders a world region (multiple of the tile size) from the real tiles
     with LCD aspect: pixels are ~2.4x taller than wide, so the image is
@@ -1426,6 +1523,19 @@ def main():
     out += ["", "tile_hit:"]
     flat = [b for h in hits for span in h for b in span]
     out.extend(db_lines(flat, 2 * TH))
+    out += ["", f"NUM_DEST        equ {NUM_DEST}", f"NUM_PICKUP      equ {NUM_PICKUP}",
+            f"DEST_NAME_LEN   equ {NAME_LEN}", "", "        ALIGN 2", "dest_pos:"]
+    for name, (tx, ty) in dests:
+        out.append(f"        dw {tx * TW + TW // 2:5d}, {ty * TH + TH // 2:5d}     ; {name}")
+    out += ["", "pickup_pos:"]
+    for tx, ty in pickups:
+        out.append(f"        dw {tx * TW + TW // 2:5d}, {ty * TH + TH // 2:5d}")
+    out += ["", "pickup_row:"]
+    for i in range(0, MAP + 1, 13):
+        out.append("        dw " + ", ".join(str(v) for v in pickup_row[i:i + 13]))
+    out += ["", "dest_name:"]
+    for name, _ in dests:
+        out.append("        db '" + name.ljust(NAME_LEN).replace("'", "") + "'")
     out += ["", "        ALIGN 2", "metatiles:"]
     for n in meta_names:
         out.append(f"        ; {meta_id[n]} {n}")

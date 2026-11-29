@@ -10,6 +10,13 @@
     = empty), tested line by line against the tile hit boxes (the shape is
     convex, so each line is one interval).
 
+  - pax_ovl / frame_ovl: byte-aligned overlays (waiting passenger 16x16,
+    target frame 64x32), per byte a (keep = NOT mask, ink) pair, W pairs per line
+  - arrow_gfx: 16 HUD arrows of 48x24 px (6 bytes x 24 lines), direction
+    d * 22.5 degrees (0 = east, clockwise), drawn with the LCD aspect;
+    entry 16 is blank (no arrow while looking for passengers)
+  - font8: 8x8 glyphs for ASCII 32..95 ('[' = Ä, '\\' = Ö, ']' = Ü)
+
 Angle a points along theta = a * 16 (0 = east, 64 = south; screen y down).
 The car is drawn in isotropic units; one scanline is 2.5 units tall because
 the 640x200 pixels are about 2.5x taller than wide.
@@ -110,6 +117,162 @@ def db_lines(data, per_line=16):
         yield "        db " + ",".join(f"{b:4d}" for b in data[i:i + per_line])
 
 
+# --- Passenger and target frame overlays ---------------------------------------
+PAX = [
+    "...........##...",
+    "....####...##...",
+    "...######..##...",
+    "...######..##...",
+    "....####..##....",
+    "..##########....",
+    ".############...",
+    ".##.######......",
+    ".##.######......",
+    ".##.######......",
+    "....######......",
+    "....##..##......",
+    "....##..##......",
+    "....##..##......",
+    "...###..###.....",
+    "................",
+]
+FRM_W, FRM_H = 64, 32
+
+
+def frame_ink():
+    ink = [[0] * FRM_W for _ in range(FRM_H)]
+    arm_x, arm_y = 16, 8                 # bracket arm length (px / lines)
+    for y in range(FRM_H):
+        for x in range(FRM_W):
+            ex = x < 5 or x >= FRM_W - 5         # 4 px strokes inside a 1 px halo
+            ey = y < 3 or y >= FRM_H - 3         # 2 line strokes inside a 1 line halo
+            nx = x < arm_x or x >= FRM_W - arm_x
+            ny = y < arm_y or y >= FRM_H - arm_y
+            if (ex and ny and 1 <= y < FRM_H - 1 and 1 <= x < FRM_W - 1 and
+                    (x < 5 and x >= 1 or x >= FRM_W - 5 and x < FRM_W - 1)) or \
+               (ey and nx and 1 <= x < FRM_W - 1 and (1 <= y < 3 or FRM_H - 3 <= y < FRM_H - 1)):
+                ink[y][x] = 1
+    return ink
+
+
+def halo(ink):
+    h, w = len(ink), len(ink[0])
+    return [[int(any(0 <= y + dy < h and 0 <= x + dx < w and ink[y + dy][x + dx]
+                     for dx in (-1, 0, 1) for dy in (-1, 0, 1)))
+             for x in range(w)] for y in range(h)]
+
+
+def overlay(ink):
+    mask = halo(ink)
+    w = len(ink[0])
+    out = []
+    for y in range(len(ink)):
+        keep = pack_row([1 - v for v in mask[y]], w)
+        for k, i in zip(keep, pack_row(ink[y], w)):
+            out += [k, i]
+    return out
+
+
+def pack_row(row, w):
+    out = []
+    for b in range(w // 8):
+        v = 0
+        for bit in range(8):
+            v = (v << 1) | row[b * 8 + bit]
+        out.append(v)
+    return out
+
+
+# --- HUD arrows ---------------------------------------------------------------
+ARW_W, ARW_H = 48, 24
+
+
+def arrow(d):
+    th = d * 2 * math.pi / 16
+    c, s = math.cos(th), math.sin(th)
+    rows = []
+    for y in range(ARW_H):
+        row = []
+        for x in range(ARW_W):
+            hits = 0
+            for sy in (0.25, 0.75):          # 2x2 supersampling
+                for sx in (0.25, 0.75):
+                    X, Y = x + sx - ARW_W / 2, (y + sy - ARW_H / 2) * YS
+                    u, v = X * c + Y * s, -X * s + Y * c
+                    if -20 <= u <= 3 and abs(v) <= 4.5 or \
+                            3 <= u <= 23 and abs(v) <= (23 - u) * 0.7:
+                        hits += 1
+            row.append(1 if hits >= 2 else 0)
+        rows.append(row)
+    return [b for r in rows for b in pack_row(r, ARW_W)]
+
+
+# --- 8x8 font (ASCII 32..95), 2 px vertical strokes -----------------------------
+GLYPHS = {
+    "0": [0x7C, 0xC6, 0xCE, 0xDE, 0xF6, 0xE6, 0x7C, 0],
+    "1": [0x30, 0x70, 0x30, 0x30, 0x30, 0x30, 0xFC, 0],
+    "2": [0x78, 0xCC, 0x0C, 0x38, 0x60, 0xCC, 0xFC, 0],
+    "3": [0x78, 0xCC, 0x0C, 0x38, 0x0C, 0xCC, 0x78, 0],
+    "4": [0x1C, 0x3C, 0x6C, 0xCC, 0xFE, 0x0C, 0x1E, 0],
+    "5": [0xFC, 0xC0, 0xF8, 0x0C, 0x0C, 0xCC, 0x78, 0],
+    "6": [0x38, 0x60, 0xC0, 0xF8, 0xCC, 0xCC, 0x78, 0],
+    "7": [0xFC, 0xCC, 0x0C, 0x18, 0x30, 0x30, 0x30, 0],
+    "8": [0x78, 0xCC, 0xCC, 0x78, 0xCC, 0xCC, 0x78, 0],
+    "9": [0x78, 0xCC, 0xCC, 0x7C, 0x0C, 0x18, 0x70, 0],
+}
+ART = {
+    "A": ".####...|##..##..|##..##..|######..|##..##..|##..##..|##..##..",
+    "B": "#####...|##..##..|##..##..|#####...|##..##..|##..##..|#####...",
+    "C": ".####...|##..##..|##......|##......|##......|##..##..|.####...",
+    "D": "####....|##.##...|##..##..|##..##..|##..##..|##.##...|####....",
+    "E": "######..|##......|##......|#####...|##......|##......|######..",
+    "F": "######..|##......|##......|#####...|##......|##......|##......",
+    "G": ".####...|##..##..|##......|##.###..|##..##..|##..##..|.#####..",
+    "H": "##..##..|##..##..|##..##..|######..|##..##..|##..##..|##..##..",
+    "I": "######..|..##....|..##....|..##....|..##....|..##....|######..",
+    "J": "...###..|....##..|....##..|....##..|##..##..|##..##..|.####...",
+    "K": "##..##..|##.##...|####....|###.....|####....|##.##...|##..##..",
+    "L": "##......|##......|##......|##......|##......|##......|######..",
+    "M": "##...##.|###.###.|#######.|##.#.##.|##...##.|##...##.|##...##.",
+    "N": "##...##.|###..##.|####.##.|##.####.|##..###.|##...##.|##...##.",
+    "O": ".####...|##..##..|##..##..|##..##..|##..##..|##..##..|.####...",
+    "P": "#####...|##..##..|##..##..|#####...|##......|##......|##......",
+    "Q": ".####...|##..##..|##..##..|##..##..|##.###..|.####...|...###..",
+    "R": "#####...|##..##..|##..##..|#####...|####....|##.##...|##..##..",
+    "S": ".####...|##..##..|##......|.####...|....##..|##..##..|.####...",
+    "T": "######..|..##....|..##....|..##....|..##....|..##....|..##....",
+    "U": "##..##..|##..##..|##..##..|##..##..|##..##..|##..##..|.####...",
+    "V": "##..##..|##..##..|##..##..|##..##..|##..##..|.####...|..##....",
+    "W": "##...##.|##...##.|##...##.|##.#.##.|#######.|###.###.|##...##.",
+    "X": "##..##..|##..##..|.####...|..##....|.####...|##..##..|##..##..",
+    "Y": "##..##..|##..##..|##..##..|.####...|..##....|..##....|..##....",
+    "Z": "######..|....##..|...##...|..##....|.##.....|##......|######..",
+    "[": "##..##..|........|.####...|##..##..|######..|##..##..|##..##..",
+    "\\": "##..##..|........|.####...|##..##..|##..##..|##..##..|.####...",
+    "]": "##..##..|........|##..##..|##..##..|##..##..|##..##..|.####...",
+    "-": "........|........|........|######..|........|........|........",
+    ".": "........|........|........|........|........|..##....|..##....",
+    ",": "........|........|........|........|..##....|..##....|.##.....",
+    "!": "..##....|..##....|..##....|..##....|..##....|........|..##....",
+    "?": ".####...|##..##..|....##..|...##...|..##....|........|..##....",
+    ":": "........|..##....|..##....|........|..##....|..##....|........",
+    "+": "........|..##....|..##....|######..|..##....|..##....|........",
+    "$": "..##....|.#####..|##......|.####...|....##..|#####...|..##....",
+    "/": ".....##.|....##..|...##...|..##....|.##.....|##......|........",
+}
+for ch, art in ART.items():
+    GLYPHS[ch] = [int(r.replace("#", "1").replace(".", "0"), 2) for r in art.split("|")] + [0]
+
+
+def font():
+    out = []
+    for code in range(32, 96):
+        g = GLYPHS.get(chr(code), [0] * 8)
+        assert len(g) == 8
+        out += g
+    return out
+
+
 def main():
     out = ["; Generated by tools/mksprites.py - do not edit.", "",
            "sin_table:"]
@@ -127,6 +290,20 @@ def main():
     out.extend(db_lines(masks, W // 8 * 2))
     out += ["", "taxi_span:"]
     out.extend(db_lines(spans, 2 * H))
+    pax = [[1 if c == "#" else 0 for c in r] for r in PAX]
+    out += ["", f"PAX_WB          equ {len(pax[0]) // 8}", f"PAX_H           equ {len(pax)}",
+            f"FRM_WB          equ {FRM_W // 8}", f"FRM_H           equ {FRM_H}",
+            f"ARW_WB          equ {ARW_W // 8}", f"ARW_H           equ {ARW_H}",
+            "", "pax_ovl:"]
+    out.extend(db_lines(overlay(pax), 4))
+    out += ["", "frame_ovl:"]
+    out.extend(db_lines(overlay(frame_ink()), 16))
+    out += ["", "arrow_gfx:"]
+    for d in range(16):
+        out.extend(db_lines(arrow(d), 12))
+    out.extend(db_lines([0] * (ARW_W // 8 * ARW_H), 12))     # 16 = no arrow
+    out += ["", "font8:"]
+    out.extend(db_lines(font(), 8))
     with open(sys.argv[1], "w") as f:
         f.write("\n".join(out) + "\n")
 

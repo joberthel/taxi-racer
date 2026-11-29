@@ -6,7 +6,10 @@ stubs, drives it with simulated key presses and timer interrupts, and after
 every frame blit (full or dirty rectangle) compares the whole VRAM viewport
 byte for byte against a reference rendering of the city from build/city.inc
 with the taxi from build/sprites.inc (also inverted). It also checks that
-the taxi body never overlaps a solid tile. Logic test only: instruction
+the taxi body never overlaps a solid tile. The overlays (waiting passenger,
+target frame) are part of the reference picture. A ride test plays five
+fares in a row (8 waiting passengers without arrow, pickup, destination,
+payout, HUD), and the HUD arrow is checked in all 16 directions. Logic test only: instruction
 counts are not cycle accurate, so timings shown in the HUD are meaningless.
 
 Usage (after ./build.sh):
@@ -16,6 +19,7 @@ Requires: pip install -r tools/requirements.txt  (unicorn, pillow)
 Exit code 0 = all blits matched.
 """
 import argparse
+import math
 import os
 import random
 import re
@@ -66,7 +70,7 @@ def load_inc(*names):
                 cur = m.group(1)
                 data[cur] = []
                 continue
-            m = re.match(r"\s+db\s+(.*)", line)
+            m = re.match(r"\s+db\s+(-?\d.*)", line)          # numbers only
             if m and cur:
                 data[cur] += [int(v) & 0xFF for v in m.group(1).split(",")]
     return data
@@ -103,6 +107,24 @@ class Machine:
                 mu.hook_add(UC_HOOK_CODE, self._hlt, None, a, a)
         a = PSP * 16 + self._after_call(code, "blit_frame")
         mu.hook_add(UC_HOOK_CODE, lambda *_: self.on_blit and self.on_blit(), None, a, a)
+        self.pause_at_loop = self.paused = False
+        a = PSP * 16 + sym["main_loop"]
+        mu.hook_add(UC_HOOK_CODE, self._loop, None, a, a)
+
+    def _loop(self, mu, *_):
+        if self.pause_at_loop:
+            self.paused = True
+            mu.emu_stop()
+
+    def sync(self):
+        """Runs to the start of the next frame, so the caller can change
+        state (e.g. teleport the taxi) without tearing a frame."""
+        self.pause_at_loop, self.paused = True, False
+        for _ in range(100):
+            self.tick()
+            if self.paused:
+                break
+        self.pause_at_loop = False
 
     def _after_call(self, code, name):
         """Offset right after 'CALL name' in the main loop."""
@@ -171,6 +193,8 @@ class Machine:
 
     # --- execution --------------------------------------------------------------
     def _run(self, n):
+        if self.paused:
+            return
         cs, ip = self.mu.reg_read(UC_X86_REG_CS), self.mu.reg_read(UC_X86_REG_IP)
         self.mu.emu_start(cs * 16 + ip, 0xFFFFF, count=n)
 
@@ -201,7 +225,11 @@ class Machine:
             self._run(200)
         self._irq(8)
 
+    def resume(self):
+        self.paused = False
+
     def ticks(self, n):
+        self.paused = False
         for _ in range(n):
             self.tick()
 
@@ -226,6 +254,13 @@ class Machine:
         v = self.r16(name)
         return v - 0x10000 if v & 0x8000 else v
 
+    def ov_slot(self, k):
+        """(ptr, wb, h, x, y) of overlay slot k."""
+        s = self.sym
+        base = PSP * 16 + s["ov_slots"] + k * s["OV_SIZE"]
+        rd = lambda f, n: int.from_bytes(self.mu.mem_read(base + s[f] - s["ov_ptr"], n), "little")
+        return rd("ov_ptr", 2), rd("ov_wb", 1), rd("ov_h", 1), rd("ov_x", 2), rd("ov_y", 2)
+
     def vram_line(self, y):
         return self.mu.mem_read(0xB8000 + (y & 1) * 0x2000 + (y >> 1) * 80, 80)
 
@@ -239,6 +274,8 @@ class Checker:
         self.span, self.hit = data["taxi_span"], data["tile_hit"]
         self.spr_w, self.spr_h = m.sym["SPR_W"], m.sym["SPR_H"]
         self.spr_bytes = m.sym["SPR_BYTES"]
+        self.ovl = {m.sym["pax_ovl"]: data["pax_ovl"], m.sym["frame_ovl"]: data["frame_ovl"]}
+        self.ov_seen = 0
         self.anchor = m.sym["SPR_ANCHOR_X"], m.sym["SPR_ANCHOR_Y"]
         s = m.sym
         self.vp_w, self.vp_h = s["VP_W"], s["VP_H"]
@@ -279,9 +316,22 @@ class Checker:
         m = self.m
         cx, cy = m.r16("cam_x"), m.r16("cam_y")
         inv = 0xFF if m.r8("inv_mode") else 0
-        wb = self.vp_w // 8
+        wb = wb_vp = self.vp_w // 8
         rows = [[self.world_byte(cx // 8 + b, cy + r) ^ inv for b in range(wb)]
                 for r in range(self.vp_h)]
+        for k in range(m.sym["OV_SLOTS"]):
+            ptr, wb, h, ox, oy = m.ov_slot(k)
+            if not ptr:
+                continue
+            ox, oy = ox // 8 - cx // 8, oy - cy
+            if 0 <= ox <= wb_vp - wb and 0 <= oy <= self.vp_h - h:
+                self.ov_seen += 1
+                d = self.ovl[ptr]
+                for r in range(h):
+                    for b in range(wb):
+                        keep, ink = d[(r * wb + b) * 2:][:2]
+                        bg = rows[oy + r][ox + b] ^ inv
+                        rows[oy + r][ox + b] = ((bg & keep) | ink) ^ inv
         sx, sy, a = self.taxi()
         vx, vy = sx - (cx & ~7), sy - cy
         if 0 <= vx and vx + self.spr_bytes * 8 <= self.vp_w and 0 <= vy \
@@ -321,6 +371,15 @@ class Checker:
         for r, row in enumerate(self.expected()):
             line = self.m.vram_line(self.vp_y + r)
             bad += sum(1 for b in range(wb) if line[self.vp_xb + b] != row[b])
+        if bad and os.environ.get("DBG") and not getattr(self, "dumped", 0) > 3:
+            self.dumped = getattr(self, "dumped", 0) + 1
+            m = self.m
+            rows = [r for r, row in enumerate(self.expected())
+                    if any(m.vram_line(self.vp_y + r)[self.vp_xb + b] != row[b] for b in range(wb))]
+            cols = [b for b in range(wb) if any(m.vram_line(self.vp_y + r)[self.vp_xb + b] != self.expected()[r][b] for r in rows)]
+            print("   MISMATCH rows", rows[0], rows[-1], "cols", cols[0], cols[-1], "state", m.r8("g_state"),
+                  "cam", m.r16("cam_x"), m.r16("cam_y"), "pos", m.r16("pos_x"), m.r16("pos_y"),
+                  "slots", [m.ov_slot(k) for k in range(8) if m.ov_slot(k)[0]], "blink", m.r8("g_blink"))
         self.worst = max(self.worst, bad)
         if self.overlap():
             self.overlaps += 1
@@ -335,6 +394,177 @@ def screenshot(m, path):
         for x in range(640):
             px[x, y] = 0 if line[x >> 3] & (0x80 >> (x & 7)) else 1   # ink = dark
     img.resize((1280, 480), Image.NEAREST).save(path)
+
+
+def hud_text(m, data, row, col, text):
+    """True if VRAM shows text in the game font at the 8x8 cell (row, col)."""
+    f = data["font8"]
+    for i, ch in enumerate(text):
+        g = f[(ord(ch) - 32) * 8:][:8]
+        for j in range(8):
+            if m.vram_line(row * 8 + j)[col + i] != g[j]:
+                return False
+    return True
+
+
+def rides(m, c, data, fails, shots, name, n=5):
+    """Plays n fares in a row: stop next to the waiting passenger, wait for
+    boarding, stop at the destination, check payout and HUD; then checks
+    the HUD arrow in all 16 directions."""
+    s = m.sym
+
+    def w16(var, v):
+        m.mu.mem_write(PSP * 16 + s[var], (v & 0xFFFF).to_bytes(2, "little"))
+
+    def place(x, y):
+        if not m.paused:
+            m.sync()
+        for var, v in (("pos_x", x), ("pos_xf", 0), ("pos_y", y), ("pos_yf", 0),
+                       ("vx", 0), ("vy", 0), ("v_fwd", 0), ("v_lat", 0)):
+            w16(var, v)
+        m.mu.mem_write(PSP * 16 + s["theta"], b"\0")
+        m.mu.mem_write(PSP * 16 + s["spr_idx"], b"\0")
+
+    def stop_near(x, y):
+        """Puts the taxi on the road next to the point (x, y), not touching
+        obstacles."""
+        for dy in (16, -16):
+            for dx in (0, 8, -8, 16, -16):
+                place(x + dx, y + dy)
+                t = c.tile_index((x + dx) // 32, (y + dy) // 16)
+                if c.attr[t] & 0x10 and not c.overlap():
+                    return True
+        return False
+
+    def status(label):
+        print(f"  {label:24s} state={m.r8('g_state')} account={m.r16('account'):5d} "
+              f"rides={m.r16('rides')} fare={m.r16('fare'):3d} time={m.r16('time_left'):3d} "
+              f"mismatch={c.worst}")
+        if c.worst:
+            fails.append(f"{label}: viewport mismatch")
+        c.worst = 0
+
+    def check_arrows():
+        """IN_TAXI: arrow in 16 directions, each at the centre and +-8 deg."""
+        arrows = data["arrow_gfx"]
+        ax, ay = s["ARW_XB"], s["ARW_Y"]
+        tx, ty = m.r16("tgt_x"), m.r16("tgt_y")
+        bad = []
+        for d in range(16):
+            for off in (-8, 0, 8):
+                m.sync()
+                a = math.radians(d * 22.5 + off)
+                w16("tgt_x", m.r16("pos_x") + round(1500 * math.cos(a)))
+                w16("tgt_y", m.r16("pos_y") + round(1500 * math.sin(a) / 2.5))
+                m.ticks(10)
+                if m.r8("arrow_dir") != d:
+                    bad.append((d, off, m.r8("arrow_dir")))
+            g = arrows[d * 144:(d + 1) * 144]
+            if any(m.vram_line(ay + y)[ax + b] != g[y * 6 + b]
+                   for y in range(24) for b in range(6)):
+                bad.append((d, "vram"))
+        if bad:
+            fails.append(f"arrow wrong: {bad}")
+        m.sync()
+        w16("tgt_x", tx)
+        w16("tgt_y", ty)
+        m.ticks(10)
+
+    def no_arrow():
+        ax, ay = s["ARW_XB"], s["ARW_Y"]
+        return m.r8("arrow_dir") == 16 and \
+            not any(m.vram_line(ay + y)[ax + b] for y in range(24) for b in range(6))
+
+    def waiting():
+        """Set of pickup spots with a waiting passenger."""
+        busy = m.mu.mem_read(PSP * 16 + s["spot_busy"], s["NUM_PICKUP"])
+        out = {i for i, v in enumerate(busy) if v}
+        if len(out) != s["NUM_WAIT"]:
+            fails.append(f"{len(out)} waiting passengers, expected {s['NUM_WAIT']}")
+        return out
+
+    def pax_pos(k):
+        """World point of some waiting passenger (a different one per k)."""
+        spots = sorted(waiting())
+        i = spots[(k * 97 + 13) % len(spots)]
+        return tuple(int.from_bytes(m.mu.mem_read(PSP * 16 + s["pickup_pos"] + i * 4 + o, 2),
+                                    "little") for o in (0, 2))
+
+    # waiting passengers blink (2-4 Hz: toggle every 16 ticks); park the taxi
+    # next to one so at least one is on screen
+    stop_near(*pax_pos(0))
+    w16("vx", 0x300)                     # (too fast to board)
+    phases, most = set(), 0
+    for _ in range(40):
+        m.ticks(2)
+        vis = sum(1 for k in range(1, s["OV_SLOTS"]) if m.ov_slot(k)[0] == s["pax_ovl"])
+        phases.add(vis > 0)
+        most = max(most, vis)
+    if phases != {False, True}:
+        fails.append(f"waiting passengers do not blink ({phases})")
+    print(f"  waiting passengers on screen (max): {most}")
+
+    names = s["dest_name"]
+    for k in range(n):
+        if m.r8("g_state") != 0:
+            fails.append(f"ride {k}: no waiting passenger")
+            break
+        px, py = pax_pos(k)
+        if not no_arrow():
+            fails.append(f"ride {k}: arrow shown while looking for passengers")
+        before = waiting()
+        if k == 0:                       # too fast: no boarding
+            stop_near(px, py)
+            w16("vx", 0x300)
+            m.ticks(6)
+            if m.r8("g_state") != 0:
+                fails.append("boarded while driving fast")
+        if not stop_near(px, py):
+            fails.append(f"ride {k}: no free road next to the passenger at ({px},{py})")
+            break
+        m.ticks(24)                      # (visible list is from the last frame)
+        if m.r8("g_state") != 1 or (m.r16("tgt_x"), m.r16("tgt_y")) != (px, py):
+            fails.append(f"ride {k}: no boarding (state {m.r8('g_state')}, pax {(px, py)}, "
+                         f"taxi {(m.r16('pos_x'), m.r16('pos_y'))}, cam {(m.r16('cam_x'), m.r16('cam_y'))}, "
+                         f"visible {m.r16('vis_n')} list {m.r8('vis_list')} idx0 {list(m.mu.mem_read(PSP*16+s['wait_idx'],4))} "
+                         f"v {m.s16('vx')},{m.s16('vy')})")
+            break
+        m.ticks(80)
+        fare, t = m.r16("fare"), m.r16("time_left")
+        dx, dy = m.r16("tgt_x"), m.r16("tgt_y")
+        idx = (m.r16("name_ptr") - names) // 20
+        name_s = bytes(m.mu.mem_read(PSP * 16 + m.r16("name_ptr"), 20)).decode()
+        status(f"ride {k} to {name_s.strip()}")
+        if m.r8("g_state") != 2 or not 0 <= idx < 32 or fare < 3 or t < 10:
+            fails.append(f"ride {k}: bad trip (state {m.r8('g_state')}, fare {fare}, time {t})")
+            break
+        if not hud_text(m, data, 7, 60, name_s) or not hud_text(m, data, 3, 72, str(fare).rjust(5)):
+            fails.append(f"ride {k}: destination / fare not shown in the HUD")
+        after = waiting()
+        if len(before ^ after) != 2:
+            fails.append(f"ride {k}: boarded passenger not replaced ({before} -> {after})")
+        if k == 0:
+            check_arrows()
+        if (dx, dy) == (px, py) or abs(dx - px) + abs(dy - py) * 2.5 < 1000:
+            fails.append(f"ride {k}: destination too close")
+        if shots and k == 0:
+            m.ticks(16)
+            screenshot(m, os.path.join(shots, f"{name}_ride.png"))
+        acc = m.r16("account")
+        if not stop_near(dx, dy):
+            fails.append(f"ride {k}: no free road next to the destination ({dx},{dy})")
+            break
+        m.ticks(12)
+        bonus = m.r16("bonus")
+        if m.r8("g_state") != 3 or m.r16("account") != acc + fare + bonus or bonus > t \
+                or m.r16("rides") != k + 1:
+            fails.append(f"ride {k}: no payout (state {m.r8('g_state')}, account "
+                         f"{acc} -> {m.r16('account')}, fare {fare}, bonus {bonus})")
+            break
+        m.ticks(140)
+        if not hud_text(m, data, 2, 72, str(m.r16("account")).rjust(5)):
+            fails.append(f"ride {k}: account not shown in the HUD")
+    status("rides done")
 
 
 def scenario(code, sym, data, cmdline, shots, name):
@@ -359,6 +589,10 @@ def scenario(code, sym, data, cmdline, shots, name):
         status(label)
 
     print(f"[{name}] args={cmdline!r}")
+    for _ in range(2000):                # startup (city setup) until INT 09h is ours
+        if m.vec[9] != (STUB, 0):
+            break
+        m.tick()
     step("start", 40)
     x0 = m.r16("pos_x")
     step("gas east", 160, "up", coast=0)
@@ -405,6 +639,7 @@ def scenario(code, sym, data, cmdline, shots, name):
     def w16(name, v):
         m.mu.mem_write(PSP * 16 + m.sym[name], (v & 0xFFFF).to_bytes(2, "little"))
     for theta, start, label in ((0, 3880, "east"), (128, 3928, "west")):
+        m.sync()                         # teleport between frames
         for var, v in (("pos_x", start), ("pos_xf", 0), ("pos_y", 2432), ("pos_yf", 0),
                        ("vx", 0), ("vy", 0), ("v_fwd", 0), ("v_lat", 0)):
             w16(var, v)
@@ -432,6 +667,7 @@ def scenario(code, sym, data, cmdline, shots, name):
     status("random driving")
 
     # Railway (soft ground): drivable, but very slow and the picture rumbles
+    m.sync()
     rail_x = int(re.search(r"RAIL_CELL_X\s+equ\s+(\d+)",
                            open(os.path.join(BUILD, "city.inc")).read()).group(1)) * 128 + 64
     for var, v in (("pos_x", rail_x), ("pos_xf", 0), ("pos_y", 30 * 64 + 32), ("pos_yf", 0),
@@ -440,6 +676,7 @@ def scenario(code, sym, data, cmdline, shots, name):
     w16("cam_bx", (rail_x - 224) & ~7)          # camera follows the teleport
     w16("cam_by", 30 * 64 + 32 - 88)
     m.mu.mem_write(PSP * 16 + m.sym["theta"], bytes([192]))
+    m.mu.mem_write(PSP * 16 + m.sym["spr_idx"], bytes([12]))   # sprite of theta 192
     before, y0 = m.r16("crashes"), m.r16("pos_y")
     m.press("up")
     m.ticks(100)
@@ -447,19 +684,24 @@ def scenario(code, sym, data, cmdline, shots, name):
     for _ in range(8):
         m.ticks(8)
         cams.add(m.r16("cam_y"))
+    v = m.s16("v_fwd")                  # terminal speed on rails: ~1/5 of the road's
     m.release("up")
     m.ticks(16)
     status("rails")
-    v, dy = m.s16("v_fwd"), y0 - m.r16("pos_y")
+    dy = y0 - m.r16("pos_y")
     if m.r16("crashes") != before or dy <= 4:
         fails.append(f"rails: not drivable (dy={dy})")
-    if v > 0x100:
+    if v > 0x200:
         fails.append(f"rails: too fast (v_fwd={v})")
     if len(cams) < 2:
         fails.append("rails: no rumble")
 
+    rides(m, c, data, fails, shots, name)
+
     if shots:
         screenshot(m, os.path.join(shots, f"{name}_end.png"))
+    if not c.ov_seen:
+        fails.append("overlay never visible")
     if c.overlaps:
         fails.append(f"taxi overlapped obstacles in {c.overlaps} frames")
     if c.taxi_seen < c.blits:
@@ -475,6 +717,7 @@ def scenario(code, sym, data, cmdline, shots, name):
     if m.vec[8] != (STUB, 0) or m.vec[9] != (STUB, 0):
         fails.append("interrupt vectors not restored")
     print(f"  blits checked: {c.blits}, camera positions: {len(c.cams)}, "
+          f"overlay frames: {c.ov_seen}, "
           f"{'OK' if not fails else 'FAILED: ' + '; '.join(fails)}")
     return not fails
 
