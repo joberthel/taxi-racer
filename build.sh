@@ -1,5 +1,5 @@
 #!/bin/sh
-# Build script: assembles TAXI.COM and copies it into a test image.
+# Build script: generates the city data, assembles TAXI.COM and copies it into a test image.
 #
 #   ./build.sh                     -> build/TAXI.COM + build/taxi360.img (empty 360 KB floppy)
 #   DOS_IMAGE=dos330.img ./build.sh -> also copy TAXI.COM into an existing DOS 3.30 image
@@ -8,9 +8,13 @@ set -eu
 cd "$(dirname "$0")"
 
 NASM=${NASM:-nasm}
+PYTHON=${PYTHON:-python3}
 mkdir -p build
 
-"$NASM" -f bin -w+all -w-reloc-abs-word -l build/taxi.lst -o build/TAXI.COM src/taxi.asm
+# Test city (tiles, metatiles, 64x64 grid) as NASM data
+"$PYTHON" tools/mkcity.py build/city.inc
+
+"$NASM" -f bin -w+all -w-reloc-abs-word -I build/ -l build/taxi.lst -o build/TAXI.COM src/taxi.asm
 SIZE=$(wc -c < build/TAXI.COM | tr -d ' ')
 echo "TAXI.COM: $SIZE Bytes"
 
