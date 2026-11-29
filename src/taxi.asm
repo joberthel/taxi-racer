@@ -104,7 +104,7 @@ SC_I            equ 17h
 SC_P            equ 19h
 SC_S            equ 1Fh
 SC_F            equ 21h
-SC_SPACE        equ 39h
+SC_CTRL         equ 1Dh                 ; left/right (E0 1D)
 SC_HOME         equ 47h                 ; numpad 7: up-left
 SC_UP           equ 48h
 SC_PGUP         equ 49h                 ; numpad 9: up-right
@@ -602,7 +602,9 @@ read_input:
         ANYKEY SC_LEFT, SC_HOME, SC_END
         sub  bl, al
         mov  [in_steer], bl             ; -1 / 0 / +1
-        mov  al, [key_state + SC_SPACE]
+        ; Handbrake on Ctrl: Space is blocked by the device's keyboard matrix
+        ; while arrow keys are held; Ctrl has its own line
+        mov  al, [key_state + SC_CTRL]
         and  al, 1
         mov  [in_hbrake], al
         ret
@@ -2050,12 +2052,12 @@ static_text:
         db 16, HUD_COL, 'Rasterbars', 0
         db 17, HUD_COL, 'Invers', 0
         db 19, HUD_COL, 'Pfeile  Fahren', 0
-        db 20, HUD_COL, 'Leert.  Handbremse', 0
+        db 20, HUD_COL, 'Strg    Handbremse', 0
         db 21, HUD_COL, 'I Invers S Kamera', 0
         db 22, HUD_COL, 'F Limit  P Raster', 0
         db 23, HUD_COL, 'ESC     Ende', 0
         db 23, 2,  'Hoch Gas, Runter Bremse/Rueckwaerts', 0
-        db 24, 2,  'Leertaste: Handbremse zum Driften', 0
+        db 24, 2,  'Strg: Handbremse zum Driften', 0
         db 0FFh
 
 %include "city.inc"

@@ -31,7 +31,7 @@ DOS boots and starts the game automatically. ESC quits.
 | Up (numpad 7/9 = up + steer) | Accelerate |
 | Down (numpad 1/3 = down + steer) | Brake, then reverse |
 | Left / Right | Steer (turn rate grows with speed, inverted while reversing) |
-| Space | Handbrake: less lateral grip, the taxi drifts |
+| Ctrl | Handbrake: less lateral grip, the taxi drifts |
 | I | Invert LCD polarity of the viewport (contrast test) |
 | S | Toggle between snap camera (default: background stays still, jumps ahead of the taxi when it nears the edge) and smooth scrolling |
 | F | Toggle the 15 FPS frame limiter (to measure headroom) |

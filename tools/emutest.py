@@ -33,7 +33,7 @@ CACHE = 0x2000          # segment returned by INT 21h/48h
 STUB = 0x0050           # segment holding a lone IRET (original vectors)
 TICK_INSNS = 3000       # instructions per 120 Hz tick
 
-SC = dict(esc=0x01, i=0x17, s=0x1F, f=0x21, space=0x39, up=0x48, left=0x4B,
+SC = dict(esc=0x01, i=0x17, s=0x1F, f=0x21, ctrl=0x1D, up=0x48, left=0x4B,
           right=0x4D, down=0x50)
 
 
@@ -350,7 +350,7 @@ def scenario(code, sym, data, cmdline, shots, name):
     if m.s16("v_fwd") > 0:
         fails.append("taxi does not brake/reverse")
     step("reverse", 120, "down")
-    step("gas + right + drift", 120, "up", "right", "space")
+    step("gas + right + drift", 120, "up", "right", "ctrl")
     if shots:
         screenshot(m, os.path.join(shots, f"{name}_drive.png"))
     # Face north (theta 192) and drive head-on into the block above the road
@@ -369,8 +369,8 @@ def scenario(code, sym, data, cmdline, shots, name):
 
     # Random driving: lots of wall contact, rotations near walls, both modes
     rng = random.Random(name)
-    combos = [("up",), ("up", "left"), ("up", "right"), ("up", "left", "space"),
-              ("up", "right", "space"), ("down",), ("down", "left"), ()]
+    combos = [("up",), ("up", "left"), ("up", "right"), ("up", "left", "ctrl"),
+              ("up", "right", "ctrl"), ("down",), ("down", "left"), ()]
     for i in range(120):
         keys = rng.choice(combos)
         m.press(*keys)
