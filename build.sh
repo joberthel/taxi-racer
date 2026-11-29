@@ -12,7 +12,13 @@ PYTHON=${PYTHON:-python3}
 mkdir -p build
 
 # Test city (tiles, metatiles, 64x64 grid) and taxi sprites as NASM data
-"$PYTHON" tools/mkcity.py build/city.inc
+# City map PNG for reviewing the layout (needs Pillow, optional)
+if "$PYTHON" -c "import PIL" 2>/dev/null; then
+    "$PYTHON" tools/mkcity.py build/city.inc --map build/city.png
+else
+    echo "note: Pillow missing, skipping build/city.png (pip install -r tools/requirements.txt)"
+    "$PYTHON" tools/mkcity.py build/city.inc
+fi
 "$PYTHON" tools/mksprites.py build/sprites.inc
 
 "$NASM" -f bin -w+all -w-reloc-abs-word -I build/ -l build/taxi.lst -o build/TAXI.COM src/taxi.asm

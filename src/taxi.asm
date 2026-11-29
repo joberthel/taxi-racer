@@ -70,28 +70,33 @@ SNAP_MARGIN_Y   equ 16
 LEAD_X          equ 128                 ; camera lead in px at full heading
 LEAD_Y          equ 48                  ; ... and in lines
 
-; Taxi sprite: raw 24x16, pre-shifted to 32 px (4 bytes) in 2 px steps.
-; Per frame and line: 4 keep bytes (AND), then 4 ink bytes (OR).
-SPR_W           equ 24
+; Taxi sprite: raw 40x16, pre-shifted to 48 px (6 bytes) in 2 px steps.
+; Per frame and line: 6 keep bytes (AND), then 6 ink bytes (OR).
+SPR_W           equ 40
 SPR_H           equ 16
-SPR_BYTES       equ 4
-SPR_ANCHOR_X    equ 12                  ; sprite pixel at the taxi position
+SPR_RAW         equ SPR_W / 8           ; raw bytes per line
+SPR_BYTES       equ SPR_RAW + 1         ; pre-shifted bytes per line (even)
+SPR_ANCHOR_X    equ 20                  ; sprite pixel at the taxi position
 SPR_ANCHOR_Y    equ 8
-SPR_FRAME       equ SPR_H * 2 * SPR_BYTES       ; 128 bytes
+SPR_FRAME       equ SPR_H * 2 * SPR_BYTES       ; 192 bytes
 SPR_ANGLES      equ 16
 SPR_SHIFTS      equ 4
+%if SPR_BYTES & 1 || SPR_H * 2 != 32
+  %error "sprite: SPR_BYTES must be even, col_test assumes SPR_H = 16"
+%endif
 
 ; Physics (one step = 4 ticks = 30 Hz). Velocities in 8.8 isotropic px
 ; per step (1 unit = 1 horizontal pixel); screen y = iso y * ASPECT_Y / 256.
 PHYS_TICKS      equ 4
 MAX_STEPS       equ 8
 ASPECT_Y        equ 102                 ; pixels are ~2.5x taller than wide
-ACCEL           equ 40h                 ; terminal speed = ACCEL * 32 = 8 px/step
+ACCEL           equ 38h                 ; terminal speed = ACCEL * 32 = 7 px/step
 REVERSE         equ 20h
 BRAKE           equ 0C0h
 STOP_EPS        equ 18h                 ; coasting below this -> stand still
-TURN_MAX        equ 6                   ; heading units (of 256) per step
-TURN_HB         equ 8                   ; ... with the handbrake
+TURN_MAX        equ 8                   ; heading units (of 256) per step
+TURN_HB         equ 10                  ; ... with the handbrake
+ASSIST_MIN      equ 200h                ; lane assist above this forward speed
 SHAKE_MIN       equ 100h                ; impact speed for shake + crash count
 SHAKE_FRAMES    equ 2
 SHAKE_PX        equ 2
@@ -101,10 +106,9 @@ FRAME_TICKS     equ 8                   ; frame limiter: 120 / 8 = 15 FPS
 ; Scancodes (set 1)
 SC_ESC          equ 01h
 SC_I            equ 17h
-SC_P            equ 19h
-SC_S            equ 1Fh
 SC_F            equ 21h
 SC_CTRL         equ 1Dh                 ; left/right (E0 1D)
+SC_SPACE        equ 39h
 SC_HOME         equ 47h                 ; numpad 7: up-left
 SC_UP           equ 48h
 SC_PGUP         equ 49h                 ; numpad 9: up-right
@@ -113,12 +117,6 @@ SC_RIGHT        equ 4Dh
 SC_END          equ 4Fh                 ; numpad 1: down-left
 SC_DOWN         equ 50h
 SC_PGDN         equ 51h                 ; numpad 3: down-right
-
-; Rasterbar colours (3D9h selects the foreground colour in 640x200 mode)
-RB_IDLE         equ 0Fh                 ; white
-RB_CACHE        equ 0Ah                 ; light green
-RB_BLIT         equ 0Ch                 ; light red
-RB_HUD          equ 0Eh                 ; yellow
 
 ; HUD text layout (8x8 cells)
 HUD_COL         equ 60                  ; labels
@@ -150,16 +148,6 @@ GLYPH_DOT       equ 11
         pop  ax
 %endmacro
 
-; Set the rasterbar colour if profiling is enabled (clobbers AL, DX)
-%macro RASTER 1
-        cmp  byte [raster_on], 0
-        je   %%skip
-        mov  dx, 3D9h
-        mov  al, %1
-        out  dx, al
-%%skip:
-%endmacro
-
 ; =============================================================================
 ;  Start
 ; =============================================================================
@@ -176,8 +164,6 @@ start:
         cli
         mov  sp, stack_top
         sti
-
-        call parse_cmdline
 
         ; --- Shrink memory block to program size (ES = PSP) ---
         mov  ah, 4Ah
@@ -250,7 +236,6 @@ main_loop:
         call simulate
         call update_camera
 
-        RASTER RB_CACHE
         call read_timer
         mov  [t0_tick], ax
         mov  [t0_count], bx
@@ -261,24 +246,19 @@ main_loop:
         jbe  .nopeak
         mov  [cache_peak], ax
 .nopeak:
-        RASTER RB_IDLE
 
         call wait_vsync
 
-        RASTER RB_BLIT
         call read_timer
         mov  [t0_tick], ax
         mov  [t0_count], bx
         call blit_frame
         call elapsed_tenths
         mov  [blit_time], ax
-        RASTER RB_IDLE
 
         call sprite_restore             ; clean background for the next frame
 
-        RASTER RB_HUD
         call update_hud
-        RASTER RB_IDLE
 
         inc  word [fps_frames]
         cmp  byte [key_hit + SC_ESC], 0  ; latched: short taps count too
@@ -294,50 +274,6 @@ mem_error:
         int  21h
         mov  ax, 4C01h
         int  21h
-
-; =============================================================================
-;  Command line: /SNAP (default) or /SMOOTH, case-insensitive, also -
-; =============================================================================
-parse_cmdline:
-        mov  byte [snap_mode], 1        ; default: snap camera (STN-friendly)
-        mov  si, 81h
-        mov  cl, [80h]
-        xor  ch, ch
-.next:  jcxz .done
-        lodsb
-        dec  cx
-        cmp  al, '/'
-        je   .opt
-        cmp  al, '-'
-        jne  .next
-.opt:   mov  di, options
-.try:   mov  bl, [di]                   ; option length, 0 = end of table
-        test bl, bl
-        jz   .next
-        xor  bh, bh
-        cmp  cx, bx
-        jb   .skip
-        push si
-        push di
-        inc  di
-.cmp:   lodsb
-        and  al, 0DFh                   ; upper case
-        cmp  al, [di]
-        jne  .nomatch
-        inc  di
-        dec  bx
-        jnz  .cmp
-        mov  al, [di]
-        mov  [snap_mode], al
-.nomatch:
-        pop  di
-        pop  si
-.skip:  mov  bl, [di]                   ; next entry: length + text + value
-        xor  bh, bh
-        add  di, bx
-        add  di, 2
-        jmp  .try
-.done:  ret
 
 ; =============================================================================
 ;  Hardware takeover & exit
@@ -568,21 +504,13 @@ wait_vsync:
 %endmacro
 
 handle_toggles:
-        TOGGLE SC_S, snap_mode
         TOGGLE SC_F, cap_off
         mov  bl, [inv_mode]
         TOGGLE SC_I, inv_mode
         cmp  bl, [inv_mode]
         je   .i
         call invert_gfx
-.i:     mov  bl, [raster_on]
-        TOGGLE SC_P, raster_on
-        cmp  bl, [raster_on]
-        je   .r
-        mov  dx, 3D9h                   ; back to the normal colour
-        mov  al, RB_IDLE
-        out  dx, al
-.r:     ret
+.i:     ret
 
 ; AL = 1 if any of the three keys is down
 %macro ANYKEY 3
@@ -602,10 +530,10 @@ read_input:
         ANYKEY SC_LEFT, SC_HOME, SC_END
         sub  bl, al
         mov  [in_steer], bl             ; -1 / 0 / +1
-        ; Handbrake on Ctrl: Space is blocked by the device's keyboard matrix
-        ; while arrow keys are held; Ctrl has its own line
-        mov  al, [key_state + SC_CTRL]
-        and  al, 1
+        ; Handbrake on Ctrl or Space. On the device Space is blocked by the
+        ; keyboard matrix while arrow keys are held (Ctrl has its own line);
+        ; Space is for PCs and VMs
+        ANYKEY SC_CTRL, SC_SPACE, SC_CTRL
         mov  [in_hbrake], al
         ret
 
@@ -700,13 +628,14 @@ phys_step:
         ; --- steering: turn rate grows with speed, inverted when reversing ---
         mov  cl, [in_steer]
         test cl, cl
-        jz   .gas
+        jz   .assist
         mov  ax, [v_fwd]
         mov  bh, ah                     ; sign of v_fwd
         call abs_ax
         shl  ax, 1
+        shl  ax, 1
         mov  al, ah
-        xor  ah, ah                     ; AX = |v_fwd| >> 7
+        xor  ah, ah                     ; AX = |v_fwd| >> 6 (full lock sooner)
         mov  dl, TURN_MAX
         cmp  byte [in_hbrake], 0
         je   .t1
@@ -726,6 +655,32 @@ phys_step:
         call try_rotate
         call get_heading
         call project                    ; heading changed: lateral slip appears
+        jmp  .gas
+
+        ; --- lane assist: without steering, pull a heading whose sprite
+        ; looks axis-parallel (sprite index (theta + 8) >> 4, i.e. -8..+7
+        ; units off) onto the axis, 1 unit per step. Unnoticeable, but the
+        ; taxi no longer drifts sideways while looking straight; visible
+        ; angles are never touched
+.assist:
+        cmp  byte [in_hbrake], 0
+        jne  .gas                       ; drifting stays free
+        cmp  word [v_fwd], ASSIST_MIN
+        jl   .gas                       ; forward only, not when crawling
+        mov  al, [theta]
+        mov  ah, al
+        and  ah, 63                     ; offset from the axis below
+        jz   .gas
+        cmp  ah, 7
+        ja   .a1
+        dec  al
+        jmp  .a2
+.a1:    cmp  ah, 64 - 8
+        jb   .gas
+        inc  al
+.a2:    call try_rotate
+        call get_heading
+        call project
 
         ; --- longitudinal: gas / brake / reverse / coast ---
 .gas:   mov  bx, [v_fwd]
@@ -924,10 +879,9 @@ cam_from_y:
         mov  cx, CAM_MAX_Y
         jmp  clamp
 
-; The camera looks ahead of the taxi along its heading (behind it while
-; reversing). Smooth: the lead eases in, the camera follows every frame.
-; Snap: the background stays still until the taxi leaves the inner zone,
-; then the camera jumps so the taxi sits behind the centre again.
+; Snap camera, looking ahead of the taxi along its heading (behind it while
+; reversing): the background stays still until the taxi leaves the inner
+; zone, then the camera jumps so the taxi sits behind the centre again.
 update_camera:
         mov  ax, [fx]
         mov  cx, LEAD_X
@@ -942,27 +896,7 @@ update_camera:
         jge  .fw
         neg  ax
         neg  bx
-.fw:    cmp  byte [snap_mode], 0
-        jne  .snap
-
-        sub  bx, [lead_x]               ; smooth: lead += (want - lead) / 8
-        mov  cl, 3
-        sar  bx, cl
-        add  [lead_x], bx
-        sub  ax, [lead_y]
-        sar  ax, cl
-        add  [lead_y], ax
-        mov  ax, [pos_x]
-        add  ax, [lead_x]
-        call cam_from_x
-        mov  [cam_bx], ax
-        mov  ax, [pos_y]
-        add  ax, [lead_y]
-        call cam_from_y
-        mov  [cam_by], ax
-        jmp  .shake
-
-.snap:  mov  [lead_x], bx
+.fw:    mov  [lead_x], bx
         mov  [lead_y], ax
         mov  ax, [pos_x]
         sub  ax, [cam_bx]
@@ -1204,9 +1138,9 @@ draw_tile:
 ;  Collision
 ; =============================================================================
 
-; CX = x, DX = y (world px, inside the world) -> NZ if the tile is solid.
-; Preserves CX, DX; clobbers AX, BX.
-solid_at:
+; CX = x, DX = y (world px, inside the world) -> BX = base tile index.
+; Preserves CX, DX; clobbers AX.
+tile_at:
         push cx
         push dx
         mov  ax, cx
@@ -1218,14 +1152,69 @@ solid_at:
         mov  cx, ax
         mov  dx, bx
         call base_tile
-        test byte [tile_attr + bx], ATTR_SOLID
         pop  dx
         pop  cx
         ret
 
-; AX = x, DX = y, BL = sprite angle -> CF = 1 if the taxi body would touch
-; a building or the sprite would leave the world. The body box is smaller
-; than a tile in both directions, so testing its 4 corners is enough.
+; BX = solid tile index, CX = a world x inside that tile, current band in
+; ct_si/ct_y/ct_n -> CF = 1 if a car line of the band overlaps the tile's
+; solid pixels on the same line (tile_hit: 16 lines x (x0, x1) inside the
+; tile, (255, 0) = none), so round obstacles like trees collide round.
+; Preserves CX, DX, SI, DI; clobbers AX, BX, BP.
+hit_test:
+        push cx
+        push si
+        push di
+        mov  ax, cx
+        and  ax, ~(TILE_W - 1)
+        sub  ax, [ct_x]
+        mov  di, ax                     ; DI = tile left, sprite-relative
+        mov  cl, 5
+        shl  bx, cl                     ; tile * TILE_H * 2
+        lea  bp, [tile_hit + bx]
+        mov  bx, [ct_y]
+        and  bx, TILE_H - 1
+        shl  bx, 1
+        add  bp, bx                     ; BP -> tile span of the band's 1st line
+        mov  si, [ct_si]                ; SI -> car span of the band's 1st line
+        mov  cx, [ct_n]
+.l:     mov  al, [si]                   ; car x0
+        cmp  al, [si + 1]
+        ja   .nx                        ; no car pixels on this line
+        mov  bl, [bp]                   ; tile x0
+        cmp  bl, [bp + 1]
+        ja   .nx                        ; nothing solid on this line
+        xor  ah, ah
+        mov  bl, [bp + 1]
+        xor  bh, bh
+        add  bx, di
+        cmp  ax, bx                     ; car x0 > tile x1?
+        jg   .nx
+        mov  al, [si + 1]
+        mov  bl, [bp]
+        xor  bh, bh
+        add  bx, di
+        cmp  ax, bx                     ; car x1 < tile x0?
+        jl   .nx
+        pop  di
+        pop  si
+        pop  cx
+        stc
+        ret
+.nx:    add  si, 2
+        add  bp, 2
+        loop .l
+        pop  di
+        pop  si
+        pop  cx
+        clc
+        ret
+
+; AX = x, DX = y, BL = sprite angle -> CF = 1 if the car's collision shape
+; would overlap the solid pixels of a tile or the sprite would leave the
+; world. Line-exact: for each tile row the sprite covers (at most 2), the
+; union of the per-line spans (taxi_span; the shape is convex) gives the x
+; range; every solid tile in it is checked line by line (hit_test).
 ; Preserves all registers.
 col_test:
         PUSHALL
@@ -1236,39 +1225,56 @@ col_test:
         sub  dx, SPR_ANCHOR_Y
         cmp  dx, WORLD_H - SPR_H
         ja   .blocked
+        mov  [ct_x], ax                 ; sprite x
         xor  bh, bh
-        shl  bx, 1
-        shl  bx, 1
-        lea  si, [taxi_box + bx]
-        xor  bh, bh
-        mov  bl, [si]
-        add  bx, ax
-        mov  [ct_l], bx
-        xor  bh, bh
-        mov  bl, [si + 1]
-        add  bx, ax
-        mov  [ct_r], bx
-        xor  bh, bh
-        mov  bl, [si + 2]
-        add  bx, dx
-        mov  [ct_t], bx
-        xor  bh, bh
-        mov  bl, [si + 3]
-        add  bx, dx
-        mov  [ct_b], bx
-        mov  cx, [ct_l]
-        mov  dx, [ct_t]
-        call solid_at
-        jnz  .blocked
-        mov  cx, [ct_r]
-        call solid_at
-        jnz  .blocked
-        mov  dx, [ct_b]
-        call solid_at
-        jnz  .blocked
-        mov  cx, [ct_l]
-        call solid_at
-        jnz  .blocked
+        mov  cl, 5
+        shl  bx, cl                     ; angle * SPR_H * 2
+        lea  si, [taxi_span + bx]
+        mov  di, SPR_H                  ; lines left
+.band:  mov  cx, dx                     ; lines in this tile row:
+        and  cx, TILE_H - 1             ;   min(lines left, 16 - (y & 15))
+        neg  cx
+        add  cx, TILE_H
+        cmp  cx, di
+        jbe  .n
+        mov  cx, di
+.n:     sub  di, cx
+        mov  [ct_si], si
+        mov  [ct_y], dx
+        mov  [ct_n], cx
+        mov  bx, 00FFh                  ; BL = min x0, BH = max x1
+.ln:    lodsw                           ; AL = x0, AH = x1 (empty: 255, 0)
+        cmp  al, bl
+        jae  .a
+        mov  bl, al
+.a:     cmp  ah, bh
+        jbe  .b
+        mov  bh, ah
+.b:     loop .ln
+        cmp  bl, bh
+        ja   .next                      ; no car pixels in this tile row
+        mov  ax, [ct_x]
+        mov  cl, bh
+        xor  ch, ch
+        add  cx, ax
+        mov  [ct_r], cx                 ; rightmost car pixel
+        mov  cl, bl
+        xor  ch, ch
+        add  cx, ax                     ; CX = leftmost car pixel
+.tile:  call tile_at
+        test byte [tile_attr + bx], ATTR_SOLID
+        jz   .free
+        call hit_test
+        jc   .blocked
+.free:
+        or   cx, TILE_W - 1             ; first pixel of the next tile
+        inc  cx
+        cmp  cx, [ct_r]
+        jbe  .tile
+.next:  add  dx, TILE_H                 ; first line of the next tile row
+        and  dx, ~(TILE_H - 1)
+        test di, di
+        jnz  .band
         POPALL
         clc
         ret
@@ -1290,45 +1296,55 @@ build_taxi_gfx:
         mov  byte [bt_lines], SPR_H
 .line:  lea  si, [taxi_mask + bx]
         call load_shift
-        not  dx                         ; keep = NOT mask
-        not  ax
-        call store4
+%assign k 0
+%rep SPR_BYTES
+        mov  al, [bt_buf + k]
+        not  al                         ; keep = NOT mask
+        mov  [di + k], al
+%assign k k + 1
+%endrep
+        add  di, SPR_BYTES
         lea  si, [taxi_ink + bx]
         call load_shift
-        call store4
-        add  bx, 3
+%assign k 0
+%rep SPR_BYTES
+        mov  al, [bt_buf + k]
+        mov  [di + k], al
+%assign k k + 1
+%endrep
+        add  di, SPR_BYTES
+        add  bx, SPR_RAW
         dec  byte [bt_lines]
         jnz  .line
         add  cl, 2
         cmp  cl, 2 * SPR_SHIFTS
         jb   .shf
-        add  bp, SPR_H * 3
-        cmp  bp, SPR_ANGLES * SPR_H * 3
+        add  bp, SPR_H * SPR_RAW
+        cmp  bp, SPR_ANGLES * SPR_H * SPR_RAW
         jb   .ang
         ret
 
-; [SI] = 3 bytes, CL = shift -> DH DL AH AL = bytes shifted right by CL
+; [SI] = SPR_RAW bytes, CL = shift -> bt_buf = SPR_BYTES bytes shifted right
 load_shift:
-        mov  dh, [si]
-        mov  dl, [si + 1]
-        mov  ah, [si + 2]
-        xor  al, al
+%assign k 0
+%rep SPR_RAW
+        mov  al, [si + k]
+        mov  [bt_buf + k], al
+%assign k k + 1
+%endrep
+        mov  byte [bt_buf + SPR_RAW], 0
         mov  ch, cl
 .l:     test ch, ch
         jz   .d
-        shr  dx, 1
-        rcr  ax, 1
+        shr  byte [bt_buf], 1
+%assign k 1
+%rep SPR_RAW
+        rcr  byte [bt_buf + k], 1
+%assign k k + 1
+%endrep
         dec  ch
         jmp  .l
 .d:     ret
-
-store4:
-        mov  [di], dh
-        mov  [di + 1], dl
-        mov  [di + 2], ah
-        mov  [di + 3], al
-        add  di, 4
-        ret
 
 ; Swap the LCD polarity of tiles and taxi (key I). Inverted taxi: inside the
 ; mask the ink becomes NOT ink, so ink' = NOT keep AND NOT ink (involution,
@@ -1341,18 +1357,17 @@ invert_gfx:
         loop .t
         mov  si, taxi_gfx
         mov  cx, SPR_ANGLES * SPR_SHIFTS * SPR_H
-.s:     mov  ax, [si]
-        mov  dx, [si + 2]
+.s:
+%assign k 0
+%rep SPR_BYTES / 2
+        mov  ax, [si + k]
         not  ax
-        not  dx
-        mov  bx, [si + 4]
+        mov  bx, [si + SPR_BYTES + k]
         not  bx
         and  bx, ax
-        mov  [si + 4], bx
-        mov  bx, [si + 6]
-        not  bx
-        and  bx, dx
-        mov  [si + 6], bx
+        mov  [si + SPR_BYTES + k], bx
+%assign k k + 2
+%endrep
         add  si, 2 * SPR_BYTES
         loop .s
         mov  byte [cache_valid], 0
@@ -1407,15 +1422,15 @@ sprite_draw:
         xor  ax, ax
 .c1:    loop .c
 
-        mov  al, [spr_idx]              ; frame = (angle * 4 + shift) * 128
+        mov  al, [spr_idx]              ; frame = (angle * 4 + shift) * SPR_FRAME
         mov  ah, SPR_SHIFTS
         mul  ah
         mov  dx, [spr_sx]
         and  dx, 6
         shr  dx, 1
         add  ax, dx
-        mov  cl, 7
-        shl  ax, cl
+        mov  cx, SPR_FRAME
+        mul  cx
         add  ax, taxi_gfx
         mov  si, ax
 
@@ -1961,19 +1976,12 @@ update_hud:
         je   .done
         mov  byte [modes_dirty], 0
         mov  dx, AT(14, HUD_VAL)
-        mov  si, str_smooth
-        cmp  byte [snap_mode], 0
-        je   .m1
-        mov  si, str_snap
-.m1:    call print_at
-        mov  dx, AT(15, HUD_VAL)
         mov  si, str_cap
         cmp  byte [cap_off], 0
         je   .m2
         mov  si, str_off
 .m2:    call print_at
-        ONOFF raster_on, 16
-        ONOFF inv_mode, 17
+        ONOFF inv_mode, 15
 .done:  ret
 
 ; =============================================================================
@@ -2020,15 +2028,9 @@ nudges          db 0, 0,  0, -1,  0, 1,  -2, 0,  2, 0,  0, -2,  0, 2
                 db -4, -2,  4, -2,  -4, 2,  4, 2
 NUM_NUDGES      equ ($ - nudges) / 2
 
-; Command line options: db length, 'TEXT', snap_mode value
-options         db 4, 'SNAP', 1
-                db 6, 'SMOOTH', 0
-                db 0
 msg_mem_error   db 'TAXI: Nicht genug Speicher.', 13, 10, '$'
 str_ok          db 'OK     ', 0
 str_timeout     db 'TIMEOUT', 0
-str_smooth      db 'weich', 0
-str_snap        db 'Snap ', 0
 str_cap         db '15   ', 0
 str_off         db 'aus  ', 0
 str_on          db 'an   ', 0
@@ -2047,17 +2049,15 @@ static_text:
         db 11, HUD_COL, 'Winkel', 0
         db 12, HUD_COL, 'Crashs', 0
         db 13, HUD_COL, 'VSync 3DAh', 0
-        db 14, HUD_COL, 'Kamera', 0
-        db 15, HUD_COL, 'FPS-Limit', 0
-        db 16, HUD_COL, 'Rasterbars', 0
-        db 17, HUD_COL, 'Invers', 0
+        db 14, HUD_COL, 'FPS-Limit', 0
+        db 15, HUD_COL, 'Invers', 0
         db 19, HUD_COL, 'Pfeile  Fahren', 0
-        db 20, HUD_COL, 'Strg    Handbremse', 0
-        db 21, HUD_COL, 'I Invers S Kamera', 0
-        db 22, HUD_COL, 'F Limit  P Raster', 0
+        db 20, HUD_COL, 'Strg/Leer Drift', 0
+        db 21, HUD_COL, 'I Invers', 0
+        db 22, HUD_COL, 'F FPS-Limit', 0
         db 23, HUD_COL, 'ESC     Ende', 0
         db 23, 2,  'Hoch Gas, Runter Bremse/Rueckwaerts', 0
-        db 24, 2,  'Strg: Handbremse zum Driften', 0
+        db 24, 2,  'Strg oder Leertaste: Handbremse zum Driften', 0
         db 0FFh
 
 %include "city.inc"
@@ -2084,10 +2084,11 @@ v_lat           resw 1
 d_fwd           resw 1
 d_lat           resw 1
 crashes         resw 1
-ct_l            resw 1                  ; collision box corners
-ct_r            resw 1
-ct_t            resw 1
-ct_b            resw 1
+ct_x            resw 1                  ; collision: sprite x
+ct_r            resw 1                  ; ... rightmost car pixel of a band
+ct_si           resw 1                  ; ... span pointer, first line,
+ct_y            resw 1                  ;     world y and line count of
+ct_n            resw 1                  ;     the current band
 lead_x          resw 1                  ; camera lead
 lead_y          resw 1
 cam_bx          resw 1                  ; camera without shake
@@ -2108,7 +2109,7 @@ spr_sx          resw 1                  ; sprite left edge, world px (even)
 spr_vbx         resw 1                  ; sprite in viewport: byte column
 spr_vy          resw 1                  ;   and line
 spr_di          resw 1                  ; cache offset of the first line
-spr_col         resw SPR_BYTES          ; ring columns of the 4 bytes
+spr_col         resw SPR_BYTES          ; ring columns of the sprite bytes
 prev_vbx        resw 1
 prev_vy         resw 1
 br_h            resw 1
@@ -2142,17 +2143,16 @@ prev_vis        resb 1
 force_full      resb 1
 shake           resb 1
 bt_lines        resb 1
+bt_buf          resb SPR_BYTES          ; pre-shift line buffer
 old_video_mode  resb 1
 cache_valid     resb 1
-snap_mode       resb 1
 cap_off         resb 1
-raster_on       resb 1
 inv_mode        resb 1
 modes_dirty     resb 1
 vsync_ok        resb 1
 vsync_shown     resb 1
         ALIGNB 2
-taxi_gfx        resb SPR_ANGLES * SPR_SHIFTS * SPR_FRAME        ; 8 KB
+taxi_gfx        resb SPR_ANGLES * SPR_SHIFTS * SPR_FRAME        ; 12 KB
 stack_bottom:
                 resb STACK_SIZE
 stack_top:

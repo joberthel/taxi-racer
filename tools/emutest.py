@@ -33,7 +33,7 @@ CACHE = 0x2000          # segment returned by INT 21h/48h
 STUB = 0x0050           # segment holding a lone IRET (original vectors)
 TICK_INSNS = 3000       # instructions per 120 Hz tick
 
-SC = dict(esc=0x01, i=0x17, s=0x1F, f=0x21, ctrl=0x1D, up=0x48, left=0x4B,
+SC = dict(esc=0x01, i=0x17, s=0x1F, f=0x21, ctrl=0x1D, space=0x39, up=0x48, left=0x4B,
           right=0x4D, down=0x50)
 
 
@@ -235,7 +235,11 @@ class Checker:
         self.m = m
         self.tg, self.mt, self.grid = data["tile_gfx"], data["metatiles"], data["city_grid"]
         self.attr = data["tile_attr"]
-        self.ink, self.mask, self.box = data["taxi_ink"], data["taxi_mask"], data["taxi_box"]
+        self.ink, self.mask = data["taxi_ink"], data["taxi_mask"]
+        self.span, self.hit = data["taxi_span"], data["tile_hit"]
+        self.spr_w, self.spr_h = m.sym["SPR_W"], m.sym["SPR_H"]
+        self.spr_bytes = m.sym["SPR_BYTES"]
+        self.anchor = m.sym["SPR_ANCHOR_X"], m.sym["SPR_ANCHOR_Y"]
         s = m.sym
         self.vp_w, self.vp_h = s["VP_W"], s["VP_H"]
         self.vp_xb, self.vp_y = s["VP_XB"], s["VP_Y"]
@@ -257,8 +261,19 @@ class Checker:
 
     def taxi(self):
         m = self.m
-        sx = (m.r16("pos_x") - 12) & ~1
-        return sx, m.r16("pos_y") - 8, m.r8("spr_idx")
+        sx = (m.r16("pos_x") - self.anchor[0]) & ~1
+        return sx, m.r16("pos_y") - self.anchor[1], m.r8("spr_idx")
+
+    def car_pixels(self):
+        """(px, line, offset, bit) of every pixel of the taxi mask."""
+        a = self.m.r8("spr_idx")
+        rb = self.spr_w // 8
+        for line in range(self.spr_h):
+            for px in range(self.spr_w):
+                o = (a * self.spr_h + line) * rb + px // 8
+                bit = 0x80 >> (px & 7)
+                if self.mask[o] & bit:
+                    yield px, line, o, bit
 
     def expected(self):
         m = self.m
@@ -269,26 +284,32 @@ class Checker:
                 for r in range(self.vp_h)]
         sx, sy, a = self.taxi()
         vx, vy = sx - (cx & ~7), sy - cy
-        if 0 <= vx and vx + 32 <= self.vp_w and 0 <= vy and vy + 16 <= self.vp_h:
+        if 0 <= vx and vx + self.spr_bytes * 8 <= self.vp_w and 0 <= vy \
+                and vy + self.spr_h <= self.vp_h:
             self.taxi_seen += 1
-            for line in range(16):
-                for px in range(24):
-                    o = a * 48 + line * 3 + px // 8
-                    bit = 0x80 >> (px & 7)
-                    if self.mask[o] & bit:
-                        ink = bool(self.ink[o] & bit) != bool(inv)
-                        x, y = vx + px, vy + line
-                        b = 0x80 >> (x & 7)
-                        rows[y][x >> 3] = (rows[y][x >> 3] | b) if ink else (rows[y][x >> 3] & ~b)
+            for px, line, o, bit in self.car_pixels():
+                ink = bool(self.ink[o] & bit) != bool(inv)
+                x, y = vx + px, vy + line
+                b = 0x80 >> (x & 7)
+                rows[y][x >> 3] = (rows[y][x >> 3] | b) if ink else (rows[y][x >> 3] & ~b)
         return rows
 
     def overlap(self):
-        """True if the taxi body box touches a solid tile."""
+        """True if a line of the taxi's collision shape (taxi_span) overlaps
+        the solid pixels of a tile on that line (tile_hit)."""
         sx, sy, a = self.taxi()
-        x0, x1, y0, y1 = self.box[a * 4:a * 4 + 4]
-        for ty in range((sy + y0) // 16, (sy + y1) // 16 + 1):
+        for line in range(self.spr_h):
+            x0, x1 = self.span[(a * self.spr_h + line) * 2:][:2]
+            if x0 > x1:
+                continue
+            y = sy + line
             for tx in range((sx + x0) // 32, (sx + x1) // 32 + 1):
-                if self.attr[self.tile_index(tx, ty)] & 0x40:
+                t = self.tile_index(tx, y // 16)
+                if not self.attr[t] & 0x40:
+                    continue
+                hx0, hx1 = self.hit[(t * 16 + y % 16) * 2:][:2]
+                if hx0 <= hx1 and sx + x0 <= tx * 32 + hx1 \
+                        and sx + x1 >= tx * 32 + hx0:
                     return True
         return False
 
@@ -343,6 +364,17 @@ def scenario(code, sym, data, cmdline, shots, name):
     step("gas east", 160, "up", coast=0)
     if m.s16("v_fwd") < 0x300 or m.r16("pos_x") <= x0 + 100:
         fails.append("taxi does not accelerate")
+    for off, want in ((250, 0), (5, 0), (240, 240)):
+        # invisible deviations (sprite still axis-parallel) are pulled onto
+        # the axis while driving straight; visible angles stay untouched
+        m.mu.mem_write(PSP * 16 + m.sym["theta"], bytes([off]))
+        m.press("up")
+        m.ticks(40)
+        m.release("up")
+        if m.r8("theta") != want:
+            fails.append(f"lane assist: theta {off} -> {m.r8('theta')}, expected {want}")
+        m.mu.mem_write(PSP * 16 + m.sym["theta"], bytes([0]))
+    status("lane assist")
     step("gas + left", 60, "up", "left", coast=0)
     if m.r8("theta") in range(0, 10):
         fails.append("taxi does not steer")
@@ -367,10 +399,26 @@ def scenario(code, sym, data, cmdline, shots, name):
     if shots:
         screenshot(m, os.path.join(shots, f"{name}_crash.png"))
 
+    # Bridge south of the start (column x 3840..3967, lines 2368..2495;
+    # railings at x 3852..3855 and 3952..3955): from the middle of the
+    # roadway, drive into both railings
+    def w16(name, v):
+        m.mu.mem_write(PSP * 16 + m.sym[name], (v & 0xFFFF).to_bytes(2, "little"))
+    for theta, start, label in ((0, 3880, "east"), (128, 3928, "west")):
+        for var, v in (("pos_x", start), ("pos_xf", 0), ("pos_y", 2432), ("pos_yf", 0),
+                       ("vx", 0), ("vy", 0), ("v_fwd", 0), ("v_lat", 0)):
+            w16(var, v)
+        m.mu.mem_write(PSP * 16 + m.sym["theta"], bytes([theta]))
+        before = m.r16("crashes")
+        step(f"bridge railing {label}", 120, "up")
+        x = m.r16("pos_x")
+        if m.r16("crashes") == before or not 3856 <= x < 3952:
+            fails.append(f"bridge railing {label}: no crash or broke through (x={x})")
+
     # Random driving: lots of wall contact, rotations near walls, both modes
     rng = random.Random(name)
     combos = [("up",), ("up", "left"), ("up", "right"), ("up", "left", "ctrl"),
-              ("up", "right", "ctrl"), ("down",), ("down", "left"), ()]
+              ("up", "right", "space"), ("down",), ("down", "left"), ()]
     for i in range(120):
         keys = rng.choice(combos)
         m.press(*keys)
@@ -378,17 +426,14 @@ def scenario(code, sym, data, cmdline, shots, name):
         m.release(*keys)
         if i == 30:
             m.tap("i")
-        if i == 60:
-            m.tap("s")
         if i == 90:
             m.tap("i")
-            m.tap("s")
     m.ticks(8)
     status("random driving")
     if shots:
         screenshot(m, os.path.join(shots, f"{name}_end.png"))
     if c.overlaps:
-        fails.append(f"taxi overlapped buildings in {c.overlaps} frames")
+        fails.append(f"taxi overlapped obstacles in {c.overlaps} frames")
     if c.taxi_seen < c.blits:
         fails.append(f"taxi off screen in {c.blits - c.taxi_seen} frames")
 
@@ -419,9 +464,7 @@ def main():
         print("warning: build/TAXI.COM differs from the test build - run ./build.sh")
     data = load_inc("city.inc", "sprites.inc")
 
-    ok = True
-    for cmdline, name in [("", "default"), ("/smooth", "smooth"), ("-SNAP", "snap")]:
-        ok &= scenario(code, sym, data, cmdline, args.shots, name)
+    ok = scenario(code, sym, data, "", args.shots, "default")
     print("ALL OK" if ok else "FAILURES")
     sys.exit(0 if ok else 1)
 
