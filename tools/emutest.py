@@ -430,6 +430,34 @@ def scenario(code, sym, data, cmdline, shots, name):
             m.tap("i")
     m.ticks(8)
     status("random driving")
+
+    # Railway (soft ground): drivable, but very slow and the picture rumbles
+    rail_x = int(re.search(r"RAIL_CELL_X\s+equ\s+(\d+)",
+                           open(os.path.join(BUILD, "city.inc")).read()).group(1)) * 128 + 64
+    for var, v in (("pos_x", rail_x), ("pos_xf", 0), ("pos_y", 30 * 64 + 32), ("pos_yf", 0),
+                   ("vx", 0), ("vy", 0), ("v_fwd", 0), ("v_lat", 0)):
+        w16(var, v)
+    w16("cam_bx", (rail_x - 224) & ~7)          # camera follows the teleport
+    w16("cam_by", 30 * 64 + 32 - 88)
+    m.mu.mem_write(PSP * 16 + m.sym["theta"], bytes([192]))
+    before, y0 = m.r16("crashes"), m.r16("pos_y")
+    m.press("up")
+    m.ticks(100)
+    cams = set()
+    for _ in range(8):
+        m.ticks(8)
+        cams.add(m.r16("cam_y"))
+    m.release("up")
+    m.ticks(16)
+    status("rails")
+    v, dy = m.s16("v_fwd"), y0 - m.r16("pos_y")
+    if m.r16("crashes") != before or dy <= 4:
+        fails.append(f"rails: not drivable (dy={dy})")
+    if v > 0x100:
+        fails.append(f"rails: too fast (v_fwd={v})")
+    if len(cams) < 2:
+        fails.append("rails: no rumble")
+
     if shots:
         screenshot(m, os.path.join(shots, f"{name}_end.png"))
     if c.overlaps:

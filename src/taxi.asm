@@ -35,6 +35,8 @@ MAP_BLOCKS      equ 64
 WORLD_W         equ MAP_BLOCKS * 4 * TILE_W     ; 8192 px
 WORLD_H         equ MAP_BLOCKS * 4 * TILE_H     ; 4096 px
 ATTR_SOLID      equ 40h
+ATTR_SOFT       equ 80h                 ; rough ground: slow + rumble
+ATTR_WALK       equ 20h                 ; with SOFT: light rough ground (median, bushes)
 
 ; Viewport on screen
 VP_W            equ 448
@@ -100,6 +102,7 @@ ASSIST_MIN      equ 200h                ; lane assist above this forward speed
 SHAKE_MIN       equ 100h                ; impact speed for shake + crash count
 SHAKE_FRAMES    equ 2
 SHAKE_PX        equ 2
+RUMBLE_MIN      equ 20h                 ; |v_fwd| above which rough ground rumbles
 
 FRAME_TICKS     equ 8                   ; frame limiter: 120 / 8 = 15 FPS
 
@@ -722,7 +725,27 @@ phys_step:
         mov  cl, 4
         sar  dx, cl
         sub  ax, dx
-.d1:    mov  [d_fwd], ax
+.d1:    call ground_attr                ; DL = attr of the tile under the taxi
+        test dl, ATTR_SOFT
+        jz   .d1b
+        mov  dh, 2                      ; rails: drag v_fwd >> 3 (top speed
+        mov  cl, 3                      ;   ~1/5), rumble +-2 lines
+        test dl, ATTR_WALK
+        jz   .r1
+        mov  dh, 1                      ; median/bushes: v_fwd >> 5, +-1 line
+        mov  cl, 5
+.r1:    mov  dl, dh
+        mov  si, bx
+        sar  si, cl
+        sub  ax, si
+        push ax
+        mov  ax, bx
+        call abs_ax
+        cmp  ax, RUMBLE_MIN
+        pop  ax
+        jb   .d1b
+        mov  [rumble], dl
+.d1b:   mov  [d_fwd], ax
 
         ; --- lateral grip: v_lat >> 1, handbrake (drift) v_lat >> 3 ---
         mov  ax, [v_lat]
@@ -758,6 +781,22 @@ phys_step:
         call shr7
         add  [vy], ax
 .move:  jmp  move_taxi
+
+; -> DL = attribute of the tile under the taxi's anchor.
+; Preserves all other registers (DH is cleared).
+ground_attr:
+        push ax
+        push bx
+        push cx
+        mov  cx, [pos_x]
+        mov  dx, [pos_y]
+        call tile_at
+        mov  dl, [tile_attr + bx]
+        xor  dh, dh
+        pop  cx
+        pop  bx
+        pop  ax
+        ret
 
 ; AL = new theta. Accept it if the hitbox of the new sprite angle fits at
 ; the current position or one nudged by a few pixels; otherwise keep the
@@ -919,11 +958,21 @@ update_camera:
         call cam_from_y
         mov  [cam_by], ax
 
-        ; --- crash shake: +2 / -2 lines for two frames ---
+        ; --- crash shake: +2 / -2 lines for two frames; rough ground
+        ; (rumble, set by the physics) alternates +2 / -2 every frame ---
 .shake: mov  ax, [cam_bx]
         mov  [cam_x], ax
         mov  ax, [cam_by]
-        cmp  byte [shake], 0
+        mov  dl, [rumble]               ; amplitude in lines (0 = none)
+        test dl, dl
+        jz   .nr
+        xor  dh, dh
+        mov  byte [rumble], 0
+        xor  byte [rumble_ph], 1
+        jnz  .s1
+        neg  dx
+        jmp  .s1
+.nr:    cmp  byte [shake], 0
         je   .ns
         dec  byte [shake]
         mov  dx, SHAKE_PX
@@ -2142,6 +2191,8 @@ spr_vis         resb 1
 prev_vis        resb 1
 force_full      resb 1
 shake           resb 1
+rumble          resb 1                  ; rumble amplitude, set per physics step
+rumble_ph       resb 1                  ; rumble direction, toggles per frame
 bt_lines        resb 1
 bt_buf          resb SPR_BYTES          ; pre-shift line buffer
 old_video_mode  resb 1
