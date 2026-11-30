@@ -2311,7 +2311,7 @@ def wait_event(m, name, limit=6000):
         if sum(1 for e in m.events if e[0] == name) > n or m.exited:
             break
         m.tick()
-    m.ticks(4)
+    m.ticks(20)                          # (unpacking and drawing the title picture)
 
 
 def shift_scenario(code, sym, data, shots):
