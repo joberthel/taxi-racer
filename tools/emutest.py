@@ -12,9 +12,24 @@ reference picture. A ride test plays five fares in a row (waiting passengers
 without arrow, pickup, destination, payout, HUD), and the HUD arrow is
 checked in all 16 directions. Crash rides check the light and heavy crash
 penalties (fare, tip, patience, cooldown, sparks, HUD message and patience
-bar) and the bail-out at patience 0 and on timeout. Logic test only:
-instruction counts are not cycle accurate, so timings shown in the HUD are
-meaningless.
+bar) and the bail-out at patience 0 and on timeout; ramming an AI car with
+a passenger aboard costs the same as a wall.
+
+Traffic (AI cars, pedestrians, particles) is part of the reference picture
+(pre-shifted here independently from the raw sprite data). Per frame the
+checker also verifies the traffic rules: cars on lane centre lines, on lane
+tiles only, never on solid pixels, never overlapping each other or the taxi
+(AABB); pedestrians on plain sidewalks; new cars / pedestrians appear outside
+the viewport; no car stands still for long unless the taxi is right there.
+A second scenario drives at random through the traffic for a minute of game
+time (inverted LCD included) and checks the pool limits and the minimap
+with its taxi marker.
+
+The debug variable ai_off (1 = cars and pedestrians removed, none spawned)
+keeps teleport-heavy tests deterministic. Logic test only: instruction counts
+are not cycle accurate, so timings shown in the HUD are meaningless; the
+work per frame is reported in instructions (from frame start to the frame
+limiter's HLT) to make regressions visible.
 
 Usage (after ./build.sh):
     python3 tools/emutest.py [--shots DIR]
@@ -114,6 +129,14 @@ class Machine:
         self.pause_at_loop = self.paused = False
         a = PSP * 16 + sym["main_loop"]
         mu.hook_add(UC_HOOK_CODE, self._loop, None, a, a)
+        # rough work per frame: instruction chunks from frame_start to the
+        # frame limiter's HLT (TICK_INSNS / 10 granularity)
+        self.chunks, self.f_start, self.busy = 0, None, []
+        a = PSP * 16 + sym["frame_start"]
+        mu.hook_add(UC_HOOK_CODE, self._fstart, None, a, a)
+
+    def _fstart(self, *_):
+        self.f_start = self.chunks
 
     def _loop(self, mu, *_):
         if self.pause_at_loop:
@@ -191,6 +214,9 @@ class Machine:
             self.pit_latch = 5000
 
     def _hlt(self, mu, address, size, _):
+        if self.f_start is not None:
+            self.busy.append((self.chunks - self.f_start) * (TICK_INSNS // 10))
+            self.f_start = None
         if mu.mem_read(address, 1) == b"\xf4":
             mu.reg_write(UC_X86_REG_IP, mu.reg_read(UC_X86_REG_IP) + 1)
             mu.emu_stop()
@@ -199,6 +225,7 @@ class Machine:
     def _run(self, n):
         if self.paused:
             return
+        self.chunks += 1
         cs, ip = self.mu.reg_read(UC_X86_REG_CS), self.mu.reg_read(UC_X86_REG_IP)
         self.mu.emu_start(cs * 16 + ip, 0xFFFFF, count=n)
 
@@ -254,6 +281,40 @@ class Machine:
     def r16(self, name):
         return int.from_bytes(self.mu.mem_read(PSP * 16 + self.sym[name], 2), "little")
 
+    def w8(self, name, v):
+        self.mu.mem_write(PSP * 16 + self.sym[name], bytes([v & 0xFF]))
+
+    def w16(self, name, v):
+        self.mu.mem_write(PSP * 16 + self.sym[name], (v & 0xFFFF).to_bytes(2, "little"))
+
+    def arr8(self, name, n):
+        return list(self.mu.mem_read(PSP * 16 + self.sym[name], n))
+
+    def arr16(self, name, n):
+        b = self.mu.mem_read(PSP * 16 + self.sym[name], 2 * n)
+        return [int.from_bytes(b[2 * i:2 * i + 2], "little", signed=True) for i in range(n)]
+
+    def traffic(self, on):
+        """Debug switch ai_off: 0 = traffic, 1 = pools cleared, no spawns
+        (applied by the next AI steps)."""
+        self.sync()
+        self.w8("ai_off", 0 if on else 1)
+        self.ticks(10)
+
+    def pools(self):
+        """Cars, pedestrians and particles as dicts (pool state)."""
+        s, n = self.sym, (self.sym["NCAR"], self.sym["NPED"], self.sym["NPART"])
+        car = dict(on=self.arr8("car_on", n[0]), type=self.arr8("car_type", n[0]),
+                   dir=self.arr8("car_dir", n[0]), stun=self.arr8("car_stun", n[0]),
+                   x=self.arr16("car_x", n[0]), y=self.arr16("car_y", n[0]),
+                   box=list(zip(*(self.arr16(k, n[0]) for k in
+                                  ("car_bx0", "car_bx1", "car_by0", "car_by1")))))
+        ped = dict(on=self.arr8("ped_on", n[1]), anim=self.arr8("ped_anim", n[1]),
+                   x=self.arr16("ped_x", n[1]), y=self.arr16("ped_y", n[1]))
+        part = dict(life=self.arr8("part_life", n[2]), kind=self.arr8("part_kind", n[2]),
+                    x=self.arr16("part_x", n[2]), y=self.arr16("part_y", n[2]))
+        return car, ped, part
+
     def s16(self, name):
         v = self.r16(name)
         return v - 0x10000 if v & 0x8000 else v
@@ -287,6 +348,35 @@ class Checker:
         self.vp_w, self.vp_h = s["VP_W"], s["VP_H"]
         self.vp_xb, self.vp_y = s["VP_XB"], s["VP_Y"]
         self.blocks = s["MAP_BLOCKS"]
+        # traffic sprites: descriptors from the binary, raw data from the
+        # .inc, pre-shifted here independently of the game's code
+        desc = code_bytes(m)[s["ai_desc"] - 0x100:][:8 * s["AI_SPRITES"]]
+        names = [f"car{t}{d}" for t in range(s["AI_CAR_TYPES"]) for d in "eswn"] + \
+            ["ped0", "ped1"] + [f"part{k}" for k in range(4)]
+        self.ai = []                    # per sprite: wb, h, raw, 4 shifted frames
+        for k, name in enumerate(names):
+            wb, h = desc[8 * k + 6], desc[8 * k + 7]
+            raw, rb = data["ai_raw_" + name], wb - 1
+            frames = []
+            for sh in (0, 2, 4, 6):
+                fr = []
+                for y in range(h):
+                    line = raw[y * 2 * rb:(y + 1) * 2 * rb]
+                    mk = int.from_bytes(bytes(line[:rb]), "big") << 8 >> sh
+                    ik = int.from_bytes(bytes(line[rb:]), "big") << 8 >> sh
+                    mb, ib = mk.to_bytes(wb, "big"), ik.to_bytes(wb, "big")
+                    fr.append([(~mb[b] & 0xFF, ib[b]) for b in range(wb)])
+                frames.append(fr)
+            self.ai.append((wb, h, frames))
+        self.car_boxo = [v - 256 if v > 127 else v for v in data["car_boxo"]]
+        self.taxi_box = data["taxi_box"]
+        self.ped_spr, self.part_spr = s["AI_SPR_PED"], s["AI_SPR_PART"]
+        self.traffic_seen = 0           # frames with traffic sprites in the viewport
+        self.bad = {}                   # traffic rule violations: name -> count
+        self.prev_pools = None
+        self.stand = {}                 # car slot -> (x, y, first tick seen there)
+        self.max_on = [0, 0, 0]
+        self.spawns_checked = 0
         self.blits = 0
         self.worst = 0
         self.overlaps = 0
@@ -344,6 +434,7 @@ class Checker:
         for k in range(m.sym["OV_SLOTS"]):
             if k != fx:
                 overlay(k)
+        self.draw_bobs(rows, inv)
         sx, sy, a = self.taxi()
         vx, vy = sx - (cx & ~7), sy - cy
         if 0 <= vx and vx + self.spr_bytes * 8 <= self.vp_w and 0 <= vy \
@@ -356,6 +447,45 @@ class Checker:
                 rows[y][x >> 3] = (rows[y][x >> 3] | b) if ink else (rows[y][x >> 3] & ~b)
         overlay(fx)                     # sparks above the taxi
         return rows
+
+    def bobs(self):
+        """(sprite, anchor x, anchor y) of all traffic sprites in slot order:
+        cars, pedestrians, particles (from the pool state)."""
+        car, ped, part = self.m.pools()
+        out = []
+        for i, on in enumerate(car["on"]):
+            if on:
+                out.append((car["type"][i] * 4 + car["dir"][i], car["x"][i], car["y"][i]))
+        for i, on in enumerate(ped["on"]):
+            if on:
+                out.append((self.ped_spr + (ped["anim"][i] >> 2 & 1), ped["x"][i], ped["y"][i]))
+        for i, life in enumerate(part["life"]):
+            if life:
+                f = 3 if part["kind"][i] else 0 if life >= 5 else 1 if life >= 3 else 2
+                out.append((self.part_spr + f, part["x"][i], part["y"][i]))
+        return out
+
+    def draw_bobs(self, rows, inv):
+        """Traffic sprites, clipped to the viewport (below the taxi)."""
+        m = self.m
+        cbx, cy = m.r16("cam_x") // 8, m.r16("cam_y")
+        wb_vp = self.vp_w // 8
+        for spr, ax, ay in self.bobs():
+            wb, h, frames = self.ai[spr]
+            sx = (ax - (wb - 1) * 4) & ~1
+            fr = frames[(sx & 6) >> 1]
+            bx, top = (sx >> 3) - cbx, ay - h // 2 - cy
+            drawn = False
+            for r in range(h):
+                if not 0 <= top + r < self.vp_h:
+                    continue
+                for b in range(wb):
+                    if 0 <= bx + b < wb_vp:
+                        keep, ink = fr[r][b]
+                        bg = rows[top + r][bx + b] ^ inv
+                        rows[top + r][bx + b] = ((bg & keep) | ink) ^ inv
+                        drawn = True
+            self.traffic_seen += drawn
 
     def overlap(self):
         """True if a line of the taxi's collision shape (taxi_span) overlaps
@@ -396,6 +526,125 @@ class Checker:
         self.worst = max(self.worst, bad)
         if self.overlap():
             self.overlaps += 1
+        self.traffic_rules()
+
+    def fail(self, name):
+        self.bad[name] = self.bad.get(name, 0) + 1
+
+    def taxi_aabb(self):
+        sx, sy, a = self.taxi()
+        x0, x1, y0, y1 = self.taxi_box[4 * a:4 * a + 4]
+        return sx + x0, sx + x1, sy + y0, sy + y1
+
+    def tile_attr(self, x, y):
+        return self.attr[self.tile_index(x // 32, y // 16)]
+
+    def box_hits_solid(self, b):
+        """True if the box (x0, x1, y0, y1) overlaps the solid pixels of a tile."""
+        x0, x1, y0, y1 = b
+        for y in range(y0, y1 + 1):
+            for tx in range(x0 // 32, x1 // 32 + 1):
+                t = self.tile_index(tx, y // 16)
+                if self.attr[t] & 0x40:
+                    hx0, hx1 = self.hit[(t * 16 + y % 16) * 2:][:2]
+                    if hx0 <= hx1 and x0 <= tx * 32 + hx1 and x1 >= tx * 32 + hx0:
+                        return True
+        return False
+
+    def traffic_rules(self):
+        """Per frame: cars on lanes, never on solid pixels, never overlapping
+        each other or the taxi; pedestrians on plain sidewalks; new ones
+        appear outside the viewport; no car stands still for long."""
+        m, s = self.m, self.m.sym
+        car, ped, part = m.pools()
+        cx, cy = m.r16("cam_x"), m.r16("cam_y")
+        vp = (cx, cx + self.vp_w - 1, cy, cy + self.vp_h - 1)
+        meet = lambda a, b: a[0] <= b[1] and a[1] >= b[0] and a[2] <= b[3] and a[3] >= b[2]
+        tb = self.taxi_aabb()
+        tick = m.r16("tick_lo")
+        cars = [i for i, on in enumerate(car["on"]) if on]
+        self.max_on = [max(self.max_on[0], len(cars)), max(self.max_on[1], sum(ped["on"])),
+                       max(self.max_on[2], sum(1 for v in part["life"] if v))]
+        prev = self.prev_pools
+        for i in cars:
+            x, y, d = car["x"][i], car["y"][i], car["dir"][i]
+            o = self.car_boxo[4 * (car["type"][i] * 4 + d):][:4]
+            box = (x + o[0], x + o[1], y + o[2], y + o[3])
+            if box != car["box"][i]:
+                self.fail("car box out of date")
+            if (y - 8) % 16 if d in (0, 2) else (x - 16) % 32:
+                self.fail("car off the lane centre line")
+            for ty in range(box[2] // 16, box[3] // 16 + 1):
+                for tx in range(box[0] // 32, box[1] // 32 + 1):
+                    if not self.attr[self.tile_index(tx, ty)] & 0x0F:
+                        self.fail("car box on a tile without lane")
+            if self.box_hits_solid(box):
+                self.fail("car on solid pixels")
+            if meet(box, tb):
+                self.fail("car overlaps the taxi")
+            for j in cars:
+                if j > i and meet(box, car["box"][j]):
+                    self.fail("cars overlap")
+            new = prev is None or not prev[0]["on"][i] or \
+                abs(prev[0]["x"][i] - x) + abs(prev[0]["y"][i] - y) > 24
+            if new and prev is not None:
+                self.spawns_checked += 1
+                if meet(box, vp):
+                    self.fail("car appeared inside the viewport")
+            # standing still: bounded, unless the taxi is right there or
+            # keeps ramming it (the clock only runs without those)
+            st = self.stand.get(i)
+            near = (tb[0] - 48 <= x <= tb[1] + 48) and (tb[2] - 24 <= y <= tb[3] + 24)
+            if new or not st or st[:2] != (x, y) or near or car["stun"][i]:
+                self.stand[i] = (x, y, tick)
+            elif (tick - st[2]) & 0xFFFF > (s["WAIT_KILL"] + 30) * 8:
+                self.fail("car stuck")
+                self.stand[i] = (x, y, tick)
+        for i in [i for i in self.stand if i not in cars]:
+            del self.stand[i]
+        for i, on in enumerate(ped["on"]):
+            if not on:
+                continue
+            x, y = ped["x"][i], ped["y"][i]
+            if self.tile_attr(x, y) & 0xF0 != 0x20:
+                self.fail("pedestrian off the sidewalk")
+            new = prev is None or not prev[1]["on"][i] or \
+                abs(prev[1]["x"][i] - x) + abs(prev[1]["y"][i] - y) > 24
+            if new and prev is not None:
+                self.spawns_checked += 1
+                if meet((x - 5, x + 5, y - 6, y + 6), vp):
+                    self.fail("pedestrian appeared inside the viewport")
+        self.prev_pools = (car, ped, part)
+
+
+def code_bytes(m):
+    return bytes(m.mu.mem_read(PSP * 16 + 0x100, m.sym["code_end"] - 0x100))
+
+
+def minimap_ok(m, data):
+    """VRAM minimap (frame, map, markers XORed at their recorded places)."""
+    s = m.sym
+    xb, wb, y0 = s["MM_XB"], s["MM_WB"], s["MM_Y"]
+    want = {}
+    for line in range(-2, s["MM_H"] + 2):
+        if line in (-2, s["MM_H"] + 1):
+            row = [0x0F] + [0xFF] * wb + [0xF0]
+        elif line in (-1, s["MM_H"]):
+            row = [0x0C] + [0] * wb + [0x30]
+        else:
+            row = [0x0C] + data["minimap"][line * wb:(line + 1) * wb] + [0x30]
+        want[line] = row
+    for rec, shape in (("mk_taxi", [0xF000] * 3),
+                       ("mk_dest", [0xFF00, 0xC300, 0xC300, 0xC300, 0xFF00])):
+        b = m.mu.mem_read(PSP * 16 + s[rec], 6)
+        if b[0]:
+            x, y = int.from_bytes(b[2:4], "little"), int.from_bytes(b[4:6], "little")
+            for k, mask in enumerate(shape):
+                mask >>= x & 7
+                want[y + k][1 + x // 8] ^= mask >> 8
+                want[y + k][2 + x // 8] ^= mask & 0xFF
+    return all(list(m.vram_line(y0 + line)[xb - 1:xb + wb + 1]) == row
+               for line, row in want.items())
 
 
 def screenshot(m, path):
@@ -426,6 +675,7 @@ def rides(m, c, data, fails, shots, name, n=5):
     the HUD arrow in all 16 directions. Then crash penalties, patience and
     the passenger bailing out (crash_rides)."""
     s = m.sym
+    m.traffic(False)                     # teleports all over the city: no traffic
 
     def w16(var, v):
         m.mu.mem_write(PSP * 16 + s[var], (v & 0xFFFF).to_bytes(2, "little"))
@@ -552,7 +802,7 @@ def rides(m, c, data, fails, shots, name, n=5):
         if m.r8("g_state") != 2 or not 0 <= idx < 32 or fare < 3 or t < 10:
             fails.append(f"ride {k}: bad trip (state {m.r8('g_state')}, fare {fare}, time {t})")
             break
-        if not hud_text(m, data, 7, 60, name_s) or not hud_text(m, data, 3, 72, str(fare).rjust(5)):
+        if not hud_text(m, data, 6, 60, name_s) or not hud_text(m, data, 2, 72, str(fare).rjust(5)):
             fails.append(f"ride {k}: destination / fare not shown in the HUD")
         after = waiting()
         if len(before ^ after) != 2:
@@ -576,7 +826,7 @@ def rides(m, c, data, fails, shots, name, n=5):
                          f"{acc} -> {m.r16('account')}, fare {fare}, bonus {bonus})")
             break
         m.ticks(140)
-        if not hud_text(m, data, 2, 72, str(m.r16("account")).rjust(5)):
+        if not hud_text(m, data, 1, 72, str(m.r16("account")).rjust(5)):
             fails.append(f"ride {k}: account not shown in the HUD")
     status("rides done")
 
@@ -594,7 +844,7 @@ def rides(m, c, data, fails, shots, name, n=5):
         return True
 
     def msg_ok(text):
-        return hud_text(m, data, 11, 60, text.ljust(20))
+        return hud_text(m, data, 10, 60, text.ljust(20))
 
     def cut(f):
         return max(1, (f >> 3) + (f >> 4)) if f else 0
@@ -646,7 +896,7 @@ def rides(m, c, data, fails, shots, name, n=5):
             fails.append(f"light crash: fare {f0} -> {f1}, patience {m.r8('patience')}, "
                          f"tip shift {m.r8('tip_shift')}")
         if not msg_ok(f"AUA! PREIS -${cut(f0)}") or not bar_ok(80) \
-                or not hud_text(m, data, 3, 72, str(f1).rjust(5)):
+                or not hud_text(m, data, 2, 72, str(f1).rjust(5)):
             fails.append("light crash: message / fare / patience bar not shown")
 
         # within the cooldown (0.5 s) another bump costs nothing
@@ -701,7 +951,7 @@ def rides(m, c, data, fails, shots, name, n=5):
                          f"{m.r16('fare')}, account {acc} -> {m.r16('account')})")
         m.ticks(8)
         if not msg_ok("MIR REICHT'S! $0") or not bar_ok(0) \
-                or not hud_text(m, data, 3, 72, "    0"):
+                or not hud_text(m, data, 2, 72, "    0"):
             fails.append("patience 0: message / $0 / empty bar not shown")
 
         def runs_off(label):
@@ -750,7 +1000,148 @@ def rides(m, c, data, fails, shots, name, n=5):
         runs_off("bail timeout")
         status("bail-outs done")
 
+        # ram an AI car with a passenger aboard: the taxi bounces like off
+        # a wall (light crash penalty), the car stands for a while
+        if not board(9):
+            fails.append(f"ram ride: no boarding (state {m.r8('g_state')})")
+            return
+        f0 = m.r16("fare")
+        m.sync()
+        m.w8("ai_off", 0)
+        place(4016, 1960)                # eastbound lane east of the start
+        w16("vx", 0x400)                 # (about 60 % top speed)
+        k, tile = 0, (122 << 8) | 128
+        cx, cy = 128 * 32 + 16, 1960
+        o = c.car_boxo[0:4]              # sedan heading east
+        for var, v in (("car_on", 1), ("car_type", 0), ("car_dir", 0), ("car_left", 0),
+                       ("car_frac", 0), ("car_stun", 200), ("car_wait", 0)):
+            m.mu.mem_write(PSP * 16 + s[var] + k, bytes([v]))
+        for var, v in (("car_x", cx), ("car_y", cy), ("car_t", tile), ("car_n", tile),
+                       ("car_bx0", cx + o[0]), ("car_bx1", cx + o[1]),
+                       ("car_by0", cy + o[2]), ("car_by1", cy + o[3])):
+            m.mu.mem_write(PSP * 16 + s[var] + 2 * k, (v & 0xFFFF).to_bytes(2, "little"))
+        c.prev_pools = None              # (placed by hand, not spawned)
+        crashes = m.r16("crashes")
+        m.press("up")
+        m.resume()
+        for t in range(120):
+            m.tick()
+            if m.r16("crashes") != crashes:
+                break
+        m.release("up")
+        m.ticks(16)
+        stun = m.r8("car_stun")
+        print(f"  ram AI car: after {t} ticks fare {f0} -> {m.r16('fare')}, patience "
+              f"{m.r8('patience')}, car stun {stun}, car x {m.r16('car_x')}")
+        if m.r16("crashes") == crashes or m.r16("fare") != f0 - cut(f0) \
+                or m.r8("patience") != 80 or not 0 < stun < s["STUN_STEPS"] \
+                or m.r16("car_x") != cx or m.r16("pos_x") >= cx:
+            fails.append("ramming an AI car: no crash penalty / car not stopped")
+        if not msg_ok(f"AUA! PREIS -${cut(f0)}"):
+            fails.append("ramming an AI car: message not shown")
+        if shots:
+            screenshot(m, os.path.join(shots, f"{name}_ram.png"))
+        m.traffic(False)
+        status("ram done")
+
     crash_rides()
+
+
+def traffic_scenario(code, sym, data, shots):
+    """Living city: a long random drive with AI cars, pedestrians and
+    particles. Every frame is compared byte for byte (traffic included, also
+    inverted) and checked by Checker.traffic_rules (lanes, solid pixels,
+    overlaps, spawns outside the viewport, no car stuck); pool limits,
+    spawn / despawn statistics, the minimap and its taxi marker."""
+    m = Machine(code, sym, "")
+    c = Checker(m, data)
+    s, fails = sym, []
+    print("[traffic]")
+    for _ in range(2000):
+        if m.vec[9] != (STUB, 0):
+            break
+        m.tick()
+    m.ticks(240)                         # standing: traffic comes in from the edges
+    car, ped, _ = m.pools()
+    print(f"  after 2 s standing: {sum(car['on'])} cars, {sum(ped['on'])} pedestrians")
+    if not sum(car["on"]) or not sum(ped["on"]):
+        fails.append("no traffic after 2 s")
+    m.sync()
+    if not minimap_ok(m, data):
+        fails.append("minimap / markers not drawn")
+    rng = random.Random("traffic")
+    combos = [("up",)] * 4 + [("up", "left"), ("up", "right"), ("up", "left", "ctrl"),
+                              ("up", "right", "ctrl"), ("down",), ()]
+    marks, blink, mm_bad, t0 = set(), set(), 0, m.r16("tick_lo")
+    seen0 = c.traffic_seen
+    for i in range(220):
+        keys = rng.choice(combos)
+        m.press(*keys)
+        m.ticks(rng.randint(10, 60))
+        m.release(*keys)
+        if i in (60, 140):
+            m.tap("i")                   # inverted LCD (traffic sprites too)
+        if i in (100, 180):
+            m.tap("i")
+        if i % 20 == 5:
+            m.sync()
+            blink.add(m.r8("mk_taxi"))
+            mm_bad += not minimap_ok(m, data)
+        if shots and i == 30:
+            screenshot(m, os.path.join(shots, "traffic.png"))
+    m.ticks(8)
+    ticks = (m.r16("tick_lo") - t0) & 0xFFFF
+
+    def marker():
+        """Taxi marker (x, line) once it is drawn (it blinks)."""
+        for _ in range(8):
+            m.sync()
+            if m.r8("mk_taxi"):
+                return tuple(m.arr16("mk_taxi", 3)[1:])
+            m.ticks(4)
+    # minimap: the taxi marker follows a teleport across the city
+    marks.add(marker())
+    m.traffic(False)
+    rail_x = int(re.search(r"RAIL_CELL_X\s+equ\s+(\d+)",
+                           open(os.path.join(BUILD, "city.inc")).read()).group(1)) * 128 + 64
+    m.sync()
+    for var, v in (("pos_x", rail_x), ("pos_xf", 0), ("pos_y", 1952), ("pos_yf", 0),
+                   ("vx", 0), ("vy", 0), ("v_fwd", 0), ("v_lat", 0)):
+        m.w16(var, v)
+    m.ticks(40)
+    marks.add(marker())
+    want = ((rail_x >> 6) - 2, (1952 >> 6) - 1)
+    if want not in marks:
+        fails.append(f"minimap: taxi marker not at {want} after the teleport ({marks})")
+    mm_bad += not minimap_ok(m, data)
+    print(f"  random drive: {ticks} ticks, {c.blits} frames, crashes {m.r16('crashes')}, "
+          f"cars spawned {m.r16('car_spawns')}, pedestrians spawned {m.r16('ped_spawns')}, "
+          f"spawns checked {c.spawns_checked}, cars given up waiting {m.r16('car_giveups')}")
+    print(f"  pools max active: cars {c.max_on[0]}/{s['NCAR']}, pedestrians "
+          f"{c.max_on[1]}/{s['NPED']}, particles {c.max_on[2]}/{s['NPART']}; frames "
+          f"with traffic in view {c.traffic_seen - seen0}; taxi marker {sorted(marks)}")
+    print(f"  mismatch={c.worst} overlaps={c.overlaps} rule violations={c.bad or 'none'}")
+    if c.worst:
+        fails.append("viewport mismatch")
+    if c.overlaps:
+        fails.append(f"taxi overlapped obstacles in {c.overlaps} frames")
+    if c.bad:
+        fails.append(f"traffic rules violated: {c.bad}")
+    if c.max_on[0] > s["NCAR"] or c.max_on[1] > s["NPED"] or c.max_on[2] > s["NPART"]:
+        fails.append("pool limits exceeded")
+    if m.r16("car_spawns") < 20 or m.r16("ped_spawns") < 20 or c.spawns_checked < 40:
+        fails.append("too few spawns")
+    if c.traffic_seen - seen0 < c.blits // 2:
+        fails.append("traffic rarely visible")
+    if len(marks) < 2 or blink != {0, 1} or mm_bad:
+        fails.append(f"minimap: taxi marker at {marks}, blink {blink}, {mm_bad} bad checks")
+    busy = sorted(m.busy)
+    if busy:
+        print(f"  work per frame (instructions, +-{TICK_INSNS // 10}): median "
+              f"{busy[len(busy) // 2]}, 90 % {busy[len(busy) * 9 // 10]}, max {busy[-1]} "
+              f"(15 FPS limiter budget here: {8 * TICK_INSNS})")
+    print(f"  {'OK' if not fails else 'FAILED: ' + '; '.join(fails)}")
+    return not fails
 
 
 def scenario(code, sym, data, cmdline, shots, name):
@@ -762,7 +1153,7 @@ def scenario(code, sym, data, cmdline, shots, name):
         print(f"  {label:24s} pos=({m.r16('pos_x'):4d},{m.r16('pos_y'):4d}) "
               f"theta={m.r8('theta'):3d} v_fwd={m.s16('v_fwd'):5d} "
               f"cam=({m.r16('cam_x'):4d},{m.r16('cam_y'):4d}) crashes={m.r16('crashes'):3d} "
-              f"mismatch={c.worst} overlaps={c.overlaps}")
+              f"mismatch={c.worst} overlaps={c.overlaps} {c.bad or ''}")
         if c.worst:
             fails.append(f"{label}: viewport mismatch")
         c.worst = 0
@@ -824,6 +1215,7 @@ def scenario(code, sym, data, cmdline, shots, name):
     # roadway, drive into both railings
     def w16(name, v):
         m.mu.mem_write(PSP * 16 + m.sym[name], (v & 0xFFFF).to_bytes(2, "little"))
+    m.traffic(False)                     # (a car on the bridge would change the impact)
     for theta, start, label in ((0, 3880, "east"), (128, 3928, "west")):
         m.sync()                         # teleport between frames
         for var, v in (("pos_x", start), ("pos_xf", 0), ("pos_y", 2432), ("pos_yf", 0),
@@ -836,7 +1228,9 @@ def scenario(code, sym, data, cmdline, shots, name):
         if m.r16("crashes") == before or not 3856 <= x < 3952:
             fails.append(f"bridge railing {label}: no crash or broke through (x={x})")
 
-    # Random driving: lots of wall contact, rotations near walls, both modes
+    # Random driving with traffic: lots of wall contact, rotations near
+    # walls, both modes
+    m.traffic(True)
     rng = random.Random(name)
     combos = [("up",), ("up", "left"), ("up", "right"), ("up", "left", "ctrl"),
               ("up", "right", "space"), ("down",), ("down", "left"), ()]
@@ -853,6 +1247,7 @@ def scenario(code, sym, data, cmdline, shots, name):
     status("random driving")
 
     # Railway (soft ground): drivable, but very slow and the picture rumbles
+    m.traffic(False)
     m.sync()
     rail_x = int(re.search(r"RAIL_CELL_X\s+equ\s+(\d+)",
                            open(os.path.join(BUILD, "city.inc")).read()).group(1)) * 128 + 64
@@ -902,8 +1297,14 @@ def scenario(code, sym, data, cmdline, shots, name):
         fails.append("no exit on ESC")
     if m.vec[8] != (STUB, 0) or m.vec[9] != (STUB, 0):
         fails.append("interrupt vectors not restored")
+    if c.bad:
+        fails.append(f"traffic rules violated: {c.bad}")
+    busy = sorted(m.busy)
+    if busy:
+        print(f"  work per frame (instructions): median {busy[len(busy) // 2]}, "
+              f"max {busy[-1]}")
     print(f"  blits checked: {c.blits}, camera positions: {len(c.cams)}, "
-          f"overlay frames: {c.ov_seen}, "
+          f"overlay frames: {c.ov_seen}, traffic frames: {c.traffic_seen}, "
           f"{'OK' if not fails else 'FAILED: ' + '; '.join(fails)}")
     return not fails
 
@@ -922,6 +1323,7 @@ def main():
     data = load_inc("city.inc", "sprites.inc")
 
     ok = scenario(code, sym, data, "", args.shots, "default")
+    ok = traffic_scenario(code, sym, data, args.shots) and ok
     print("ALL OK" if ok else "FAILURES")
     sys.exit(0 if ok else 1)
 

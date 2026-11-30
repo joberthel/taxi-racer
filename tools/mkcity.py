@@ -6,6 +6,10 @@ Three levels, all 1 bpp (bit set = ink = dark pixel on the LCD):
   - metatiles:  4x4 base tile indices = 16 bytes (one city block, 128x64 px)
   - city grid:  64x64 metatile indices = 4096 bytes (8192x4096 px)
 plus per tile an attribute byte and 16 per-line collision spans (tile_hit).
+Attribute bits 0-3 are the lane directions N/E/S/W for the AI cars (junction
+centre tiles carry the two lanes crossing them); the generator checks that
+every lane leads on. Also the 64x64-metatile minimap (1 bpp, 2 px x 1 line
+per metatile) for the HUD.
 
 Usage: mkcity.py <output.inc> [preview.png] [--map city.png]
 """
@@ -127,8 +131,14 @@ GREY = lambda x, y: ((x >> 1) + y) & 1          # 2x1 checker, ~50 %
 # --- Roads: dark asphalt, light markings (right-hand traffic) ---------------
 def asphalt(t): t.rect(0, 0, TW - 1, TH - 1)
 
-@tile("road", ROAD | N | E | S | W)
-def _(t): asphalt(t)
+# Junction centre (2x2 tiles): each tile carries the two lanes crossing it,
+# so AI cars circulate counter-clockwise (right-hand traffic): top-left W|S,
+# top-right W|N, bottom-left E|S, bottom-right E|N. Entering from a lane
+# and taking the first legal exit is a right turn, the second goes
+# straight, the third turns left.
+for _name, _bits in (("road_ws", W | S), ("road_wn", W | N), ("road_es", E | S),
+                     ("road_en", E | N)):
+    tile(_name, ROAD | _bits)(asphalt)
 
 @tile("lane_w", ROAD | W)            # upper lane of an E-W road
 def _(t): asphalt(t); t.rect(0, TH - 1, 15, TH - 1, 0)
@@ -598,8 +608,8 @@ rng = random.Random(1994)
 metatiles = {
     "junction": meta([
         ["corner_tl", "zebra_s", "zebra_n", "corner_tr"],
-        ["zebra_w", "road", "road", "zebra_w"],
-        ["zebra_e", "road", "road", "zebra_e"],
+        ["zebra_w", "road_ws", "road_wn", "zebra_w"],
+        ["zebra_e", "road_es", "road_en", "zebra_e"],
         ["corner_bl", "zebra_s", "zebra_n", "corner_br"],
     ]),
 }
@@ -866,9 +876,8 @@ for e in candidates:
 def junction_meta(dirs):
     n, e, s_, w = ("N" in dirs), ("E" in dirs), ("S" in dirs), ("W" in dirs)
     rows = [["walk"] * 4 for _ in range(4)]
-    for r in (1, 2):
-        for c in (1, 2):
-            rows[r][c] = "road"
+    rows[1][1:3] = ["road_ws", "road_wn"]
+    rows[2][1:3] = ["road_es", "road_en"]
     if n: rows[0][1:3] = ["zebra_s", "zebra_n"]
     if s_: rows[3][1:3] = ["zebra_s", "zebra_n"]
     if w: rows[1][0], rows[2][0] = "zebra_w", "zebra_e"
@@ -965,9 +974,9 @@ def bridge_pixel(wx, wy, tx):
     """N-S bridge: lanes as on land, 16 px sidewalks, 4 px railings, water
     outside."""
     x = wx & 31
-    if tx in (1, 2):                    # lanes: copy the road tiles
+    if tx in (1, 2):                    # lanes: the road tiles themselves
         t = tiles[index["lane_s" if tx == 1 else "lane_n"]][1]
-        return t.px[wy & 15][x], False, ROAD
+        return t.px[wy & 15][x], False, ROAD | (S if tx == 1 else N)
     if tx == 3:
         x = 31 - x                      # right side mirrored
     if x >= 16:
@@ -1284,10 +1293,11 @@ def avenue_cells(cx):
     if cx % 3 == 0:
         dirs = roads_at(i, AVE_J) | ({"S"} if seg_v(i, AVE_J) in segs else set())
         w, e = "W" in dirs, "E" in dirs
-        top = [["walk"] * 4, [None, "road", "road", None], [None, "road", "road", None],
-               [None, "road", "road", None]]
-        bot = [[None, "road", "road", None], [None, "road", "road", None],
-               [None, "road", "road", None], ["walk"] * 4]
+        # 4-lane crossing: the median rows carry only the N-S lanes
+        top = [["walk"] * 4, [None, "road_ws", "road_wn", None],
+               [None, "road_ws", "road_wn", None], [None, "lane_s", "lane_n", None]]
+        bot = [[None, "lane_s", "lane_n", None], [None, "road_es", "road_en", None],
+               [None, "road_es", "road_en", None], ["walk"] * 4]
         for rows, lanes in ((top, ("zebra_w", "zebra_w", "median_t")),
                             (bot, ("median_b", "zebra_e", "zebra_e"))):
             r0 = 1 if rows is top else 0
@@ -1470,6 +1480,53 @@ pickup_row = [next((i for i, (_, ty) in enumerate(pickups) if ty // 4 >= r), NUM
 assert len(dests) == NUM_DEST and all(len(n) <= NAME_LEN for n, _ in dests)
 
 
+# --- AI lanes and minimap -------------------------------------------------------
+# AI cars drive from tile centre to tile centre. A car moving in direction d
+# may continue in d' (never straight back) if its tile has the bit d' and
+# the neighbour in d' has the bit d' as well. Every state (tile, d) with d
+# among the tile's bits must have such a successor, otherwise a car could
+# get stuck (the game would despawn it).
+DIRS = ((E, 1, 0), (S, 0, 1), (W, -1, 0), (N, 0, -1))   # game order 0..3
+OPP = {E: W, W: E, N: S, S: N}
+
+
+def lane_bits(tx, ty):
+    t = world_tile(tx, ty)
+    return 0 if t is None else tiles[t][2] & 0x0F
+
+
+def lane_check():
+    """-> (number of lane states, list of dead (tx, ty, d) states)."""
+    dead, n = [], 0
+    for ty in range(MAP * 4):
+        for tx in range(MAP * 4):
+            bits = lane_bits(tx, ty)
+            for d, _, _ in DIRS:
+                if not bits & d:
+                    continue
+                n += 1
+                if not any(b & bits and b != OPP[d] and lane_bits(tx + dx, ty + dy) & b
+                           for b, dx, dy in DIRS):
+                    dead.append((tx, ty, d))
+    return n, dead
+
+
+def minimap():
+    """64 x 64 cells as 2 px x 1 line each (the LCD aspect): road cells (any
+    tile with lane bits) dark, river cells a 2x1 checker, the rest light.
+    16 bytes x 64 lines, MSB = left."""
+    out = []
+    for cy in range(MAP):
+        row = []
+        for cx in range(MAP):
+            m = metatiles[meta_names[grid[cy * MAP + cx]]]
+            road = any(tiles[t][2] & 0x0F for t in m)
+            v = 1 if road else ((cx + cy) & 1) if (cx, cy) in water else 0
+            row += [v, v]
+        out += [sum(row[b * 8 + i] << (7 - i) for i in range(8)) for b in range(16)]
+    return out
+
+
 def render(x0, y0, w, h):
     """Renders a world region (multiple of the tile size) from the real tiles
     with LCD aspect: pixels are ~2.4x taller than wide, so the image is
@@ -1503,6 +1560,11 @@ def main():
     args = ap.parse_args()
     assert len(tiles) <= MAX_TILES, f"{len(tiles)} tiles"
     assert len(metatiles) <= 256
+    n, dead = lane_check()
+    # The only lane tiles without a way on are the two median rows of the
+    # avenue's level crossing (no car can drive in; a car spawned there is
+    # removed by the game)
+    assert len(dead) <= 4 and all(tx // 4 == RX for tx, _, _ in dead), dead
     out = [
         "; Generated by tools/mkcity.py - do not edit.",
         f"NUM_TILES       equ {len(tiles)}",
@@ -1536,6 +1598,9 @@ def main():
     out += ["", "dest_name:"]
     for name, _ in dests:
         out.append("        db '" + name.ljust(NAME_LEN).replace("'", "") + "'")
+    out += ["", f"; {n} lane states, {len(dead)} without a successor",
+            "minimap:"]
+    out.extend(db_lines(minimap()))
     out += ["", "        ALIGN 2", "metatiles:"]
     for n in meta_names:
         out.append(f"        ; {meta_id[n]} {n}")

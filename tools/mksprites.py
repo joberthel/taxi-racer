@@ -19,6 +19,13 @@
     d * 22.5 degrees (0 = east, clockwise), drawn with the LCD aspect;
     entry 16 is blank (no arrow while looking for passengers)
   - font8: 8x8 glyphs for ASCII 32..95 ('[' = Ä, '\\' = Ö, ']' = Ü)
+  - traffic (after ovl_end, not inverted in place): ai_desc descriptors and
+    raw sprites (per line RB mask bytes, RB ink bytes) of 3 car types x 4
+    directions (E-W 32x8, N-S 24x14), 2 pedestrian frames (8x12, dark with a
+    light halo) and 4 particle frames (dust puff shrinking, debris, 8x4); the
+    game pre-shifts them in 2 px steps. car_boxo: car collision boxes relative
+    to the anchor; taxi_box: bounding box of the taxi's collision shape per
+    angle
 
 Angle a points along theta = a * 16 (0 = east, 64 = south; screen y down).
 The car is drawn in isotropic units; one scanline is 2.5 units tall because
@@ -262,6 +269,158 @@ def arrow(d):
     return [b for r in rows for b in pack_row(r, ARW_W)]
 
 
+# --- Traffic: AI cars, pedestrians, particles ----------------------------------
+# Raw sprites (mask + ink, MSB = left, RB bytes x H lines), pre-shifted by the
+# game at startup in 2 px steps to RB + 1 bytes and stored as (keep, ink)
+# pairs. The anchor (= the object's position) is the raster centre (RB * 4,
+# H / 2). Cars: 3 types x 4 directions (game order E, S, W, N); E-W cars in
+# a 32x8 raster, N-S cars in 24x14 (the LCD pixels are ~2.5x taller than wide).
+CAR_TYPES = (                        # length, width (isotropic units), style
+    (28.0, 16.0, "sedan"),
+    (31.0, 17.0, "van"),
+    (24.0, 16.0, "compact"),
+)
+CAR_RASTER = {0: (32, 8), 1: (24, 14)}          # E-W, N-S: width px, lines
+
+
+def car_dark(u, v, L, Wd, style):
+    """Dark details on the light body (u forward, v lateral)."""
+    av = abs(v)
+    f = L / 2
+    if style == "van":                   # short hood, long cargo roof
+        return f - 9 <= u <= f - 4 and av <= Wd / 2 - 2.5     # windscreen
+    if style == "compact":               # short, windscreen only
+        return f - 7 <= u <= f - 4 and av <= Wd / 2 - 2.5
+    if f - 9 <= u <= f - 4.5 and av <= Wd / 2 - 2.5:
+        return True                          # windscreen
+    return -f + 3 <= u <= -f + 5.5 and av <= Wd / 2 - 3      # rear window
+
+
+def render_car(t, d):
+    L, Wd, style = CAR_TYPES[t]
+    RW, RH = CAR_RASTER[d & 1]
+    th = d * math.pi / 2
+    c, s = round(math.cos(th)), round(math.sin(th))
+    ax, ay = RW // 2, RH // 2
+    car = [[0] * RW for _ in range(RH)]
+    ink = [[0] * RW for _ in range(RH)]
+    rad = 3.5
+    for y in range(RH):
+        for x in range(RW):
+            X, Y = x + 0.5 - ax, (y + 0.5 - ay) * YS
+            u, v = X * c + Y * s, -X * s + Y * c
+            du, dv = abs(u) - (L / 2 - rad), abs(v) - (Wd / 2 - rad)
+            body = (du * du + dv * dv <= rad * rad) if du > 0 and dv > 0 else \
+                abs(u) <= L / 2 and abs(v) <= Wd / 2
+            wheel = abs(abs(u) - (L / 2 - 6)) <= 2.5 and Wd / 2 - 1 <= abs(v) <= Wd / 2 + 1
+            if body or wheel:
+                car[y][x] = 1
+                ink[y][x] = 1 if wheel and not body or body and car_dark(u, v, L, Wd, style) else 0
+
+    def inside(x, y):
+        return 0 <= x < RW and 0 <= y < RH and car[y][x]
+    for y in range(RH):
+        for x in range(RW):
+            if car[y][x] and not all(inside(x + dx, y + dy) for dx, dy in
+                                     ((-2, 0), (-1, 0), (1, 0), (2, 0), (0, -1), (0, 1))):
+                ink[y][x] = 1                # contour: 2 px / 1 line
+    return car, ink
+
+
+PED = (                                  # 8 px x 12 lines incl. the light halo
+    ["........", "..####..", "..####..", ".######.", ".######.", ".######.",
+     "..####..", "..####..", ".##..##.", ".##..##.", "##....##", "........"],
+    ["........", "..####..", "..####..", ".######.", ".######.", ".######.",
+     "..####..", "..####..", "..####..", "..####..", "..####..", "........"],
+)
+# Particles, 8 px x 4 lines: '#' ink, 'o' light; dust puff shrinking (3
+# frames), crash debris
+PART = (
+    [".######.", "##oooo##", "##oooo##", ".######."],
+    ["..####..", ".##oo##.", ".##oo##.", "..####.."],
+    ["........", "...##...", "...##...", "........"],
+    ["oooooooo", "o##oo##o", "o##oo##o", "oooooooo"],
+)
+
+
+def ped_frames():
+    out = []
+    for art in PED:
+        ink = [[1 if ch == "#" else 0 for ch in r] for r in art]
+        out.append((halo(ink), ink))
+    return out
+
+
+def part_frames():
+    out = []
+    for art in PART:
+        out.append(([[1 if ch in "#o" else 0 for ch in r] for r in art],
+                    [[1 if ch == "#" else 0 for ch in r] for r in art]))
+    return out
+
+
+def ai_sprites():
+    """-> list of (name, mask rows, ink rows): cars type * 4 + dir, then
+    the 2 pedestrian frames, then the 4 particle frames."""
+    out = []
+    for t in range(len(CAR_TYPES)):
+        for d in range(4):
+            m, i = render_car(t, d)
+            out.append((f"car{t}{'eswn'[d]}", m, i))
+    for k, (m, i) in enumerate(ped_frames()):
+        out.append((f"ped{k}", m, i))
+    for k, (m, i) in enumerate(part_frames()):
+        out.append((f"part{k}", m, i))
+    return out
+
+
+def box(rows, ox, oy):
+    """Bounding box (x0, x1, y0, y1) of the set pixels relative to (ox, oy)."""
+    pts = [(x, y) for y, r in enumerate(rows) for x, v in enumerate(r) if v]
+    return (min(x for x, _ in pts) - ox, max(x for x, _ in pts) - ox,
+            min(y for _, y in pts) - oy, max(y for _, y in pts) - oy)
+
+
+def ai_data(spans):
+    """NASM lines: descriptors, raw sprites, car and taxi boxes."""
+    sprs = ai_sprites()
+    out = ["", "; AI sprites: dw raw, dw offset of the 4 pre-shifted frames,",
+           "; dw frame bytes, db width in bytes (pre-shifted), db lines",
+           f"AI_SPRITES      equ {len(sprs)}", f"AI_CAR_TYPES    equ {len(CAR_TYPES)}",
+           f"AI_SPR_PED      equ {4 * len(CAR_TYPES)}",
+           f"AI_SPR_PART     equ {4 * len(CAR_TYPES) + len(PED)}", "ai_desc:"]
+    off, maxb = 0, {}
+    for name, m, i in sprs:
+        rb, h = len(m[0]) // 8, len(m)
+        fsize = 2 * (rb + 1) * h
+        out.append(f"        dw ai_raw_{name}, {off:5d}, {fsize:4d}")
+        out.append(f"        db {rb + 1}, {h}")
+        off += 4 * fsize
+        kind = name[:3]
+        maxb[kind] = max(maxb.get(kind, 0), (rb + 1) * h)
+    out += [f"AI_GFX_BYTES    equ {off}", f"CAR_SAVE        equ {maxb['car']}",
+            f"PED_SAVE        equ {maxb['ped']}", f"PART_SAVE       equ {maxb['par']}"]
+    for name, m, i in sprs:              # per line: RB mask bytes, RB ink bytes
+        w = len(m[0])
+        out.append(f"ai_raw_{name}:")
+        for y in range(len(m)):
+            out.append("        db " + ",".join(f"{b:4d}" for b in
+                                                pack_row(m[y], w) + pack_row(i[y], w)))
+    out += ["", "; Car collision boxes (x0, x1, y0, y1) relative to the anchor,",
+            "; per type * 4 + dir", "car_boxo:"]
+    for name, m, i in sprs[:4 * len(CAR_TYPES)]:
+        out.append("        db " + ",".join(str(v) for v in box(m, len(m[0]) // 2, len(m) // 2)))
+    out += ["", "; Taxi: bounding box (x0, x1, y0, y1) of the collision shape per",
+            "; angle, relative to the sprite's top-left corner", "taxi_box:"]
+    for a in range(16):
+        sp = spans[a * 2 * H:(a + 1) * 2 * H]
+        xs = [(sp[2 * y], sp[2 * y + 1]) for y in range(H) if sp[2 * y] <= sp[2 * y + 1]]
+        ys = [y for y in range(H) if sp[2 * y] <= sp[2 * y + 1]]
+        out.append(f"        db {min(a for a, _ in xs)},{max(b for _, b in xs)},"
+                   f"{min(ys)},{max(ys)}")
+    return out
+
+
 # --- 8x8 font (ASCII 32..95), 2 px vertical strokes -----------------------------
 GLYPHS = {
     "0": [0x7C, 0xC6, 0xCE, 0xDE, 0xF6, 0xE6, 0x7C, 0],
@@ -362,6 +521,7 @@ def main():
         out += ["", f"{label}:"]
         out.extend(db_lines(overlay(art(img)), 2 * len(img[0]) // 8))
     out += ["", "ovl_end:"]
+    out += ai_data(spans)               # (raw: the game inverts its pre-shifted copies)
     out += ["", "arrow_gfx:"]
     for d in range(16):
         out.extend(db_lines(arrow(d), 12))

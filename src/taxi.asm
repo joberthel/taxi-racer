@@ -1,5 +1,5 @@
 ; =============================================================================
-;  TAXI RACER (DOS / NEC V30 / CGA mode 6)  --  driving test
+;  TAXI RACER (DOS / NEC V30 / CGA mode 6)
 ; -----------------------------------------------------------------------------
 ;  - .COM program, NASM:  nasm -f bin -I build/ -o TAXI.COM src/taxi.asm
 ;  - Screen: 448x176 viewport (left), static cockpit HUD (right + bottom)
@@ -22,6 +22,11 @@
 ;  - Overlays (passenger, target frame; crash sparks above the taxi):
 ;    byte-aligned, composited into the tile cache below the taxi; their
 ;    rectangle is blitted when they change
+;  - Traffic: SoA pools of 10 AI cars, 16 pedestrians, 16 particles, spawned
+;    just outside the viewport; cars follow the lane bits of the tiles and
+;    reserve tiles, the taxi collides with them (AABB -> crash penalties);
+;    pre-shifted sprites clipped into the tile cache, dirty-rect blits
+;  - HUD minimap of the road network with blinking taxi / destination marker
 ;  - ESC: clean exit (PIT, vectors, video mode, BDA keyboard state)
 ; =============================================================================
 
@@ -154,14 +159,59 @@ BAIL_TICKS      equ 180                 ; 1.5 s running off
 BAIL_OFF_X      equ 16                  ; start next to the taxi (px / lines)
 BAIL_OFF_Y      equ 10
 
+; Traffic (SoA pools, one AI step every second physics step = 15 Hz)
+NCAR            equ 10                  ; AI cars
+NPED            equ 16                  ; pedestrians
+NPART           equ 16                  ; particles (power of 2)
+NBOB            equ NCAR + NPED + NPART ; sprite slots: cars, pedestrians, particles
+BOB_PED         equ NCAR
+BOB_PART        equ NCAR + NPED
+KEEP_X          equ 128                 ; despawn beyond the viewport + this (px)
+KEEP_Y          equ 64                  ; ... (lines)
+WAIT_MAX        equ 45                  ; AI steps (3 s) blocked: gone if out of sight
+WAIT_KILL       equ 150                 ; 10 s blocked by other cars: gone anyway
+STUN_STEPS      equ 15                  ; a car stands 1 s after the taxi hit it
+GAP_X           equ 4                   ; cars stop this far before the taxi
+GAP_Y           equ 2                   ;   (px / lines)
+PED_V           equ 0180h               ; walking speed, 8.8 px per AI step (22 px/s)
+PED_VV          equ PED_V * ASPECT_Y / 256      ; ... vertically in lines
+FLEE_X          equ 24                  ; pedestrians run from the taxi within
+FLEE_Y          equ 10                  ;   this margin around its box
+FLEE_STEPS      equ 15                  ; ... for 1 s at double speed
+VIEW_MX         equ 24                  ; sprites drawn only with the anchor this
+VIEW_MY         equ 12                  ;   close to the viewport (px / lines)
+DUST_V          equ 200h                ; dust behind the taxi above this |v_fwd|
+DUST_LAT        equ 0C0h                ;   when sliding (|v_lat|) or on rough ground
+DUST_LIFE       equ 6                   ; AI steps
+DEBRIS_LIFE     equ 5
+PART_DUST       equ 0                   ; particle kinds = first sprite frame
+PART_DEBRIS     equ 3
+%if NPART & (NPART - 1) || NBOB & 1
+  %error "NPART must be a power of 2, NBOB even"
+%endif
+
+; Graphics segment (allocated): tile cache ring, pre-shifted taxi, then the
+; pre-shifted traffic sprites as (keep, ink) pairs
+TAXI_GFX_OFF    equ CACHE_BYTES
+AI_GFX_OFF      equ TAXI_GFX_OFF + SPR_ANGLES * SPR_SHIFTS * SPR_FRAME
+GFX_PARAS       equ (AI_GFX_OFF + AI_GFX_BYTES + 15) / 16
+BOB_SAVE_BYTES  equ NCAR * CAR_SAVE + NPED * PED_SAVE + NPART * PART_SAVE
+
 ; HUD arrow position (bytes / scanlines)
 ARW_XB          equ 67
-ARW_Y           equ 64
-; HUD patience bar (row 12): 2 px frame, 2 px gap, 100 px fill (1 px per
+ARW_Y           equ 56
+; HUD patience bar (row 11): 2 px frame, 2 px gap, 100 px fill (1 px per
 ; point), 2 px gap, 2 px frame = pixels 532..639 (bytes 66..79)
 PAT_XB          equ 66
 PAT_WB          equ 14
-PAT_Y           equ 12 * 8 + 1          ; top frame line (then 4 fill lines, frame)
+PAT_Y           equ 11 * 8 + 1          ; top frame line (then 4 fill lines, frame)
+; HUD minimap: 64 x 64 metatiles as 2 px x 1 line each (the LCD aspect),
+; framed (2 px / 1 line, 2 px / 1 line gap), rows 12..20
+MM_XB           equ 62
+MM_WB           equ 16
+MM_Y            equ 99                  ; first map line (frame at 97, 164)
+MM_W            equ 128
+MM_H            equ 64
 %if PAT_XB & 1 || PAT_WB & 1
   %error "patience bar must be word aligned"
 %endif
@@ -233,15 +283,17 @@ start:
         int  21h
         jc   mem_error
 
-        ; --- Allocate tile cache segment ---
+        ; --- Allocate the graphics segment (tile cache + sprites) ---
         mov  ah, 48h
-        mov  bx, CACHE_PARAS
+        mov  bx, GFX_PARAS
         int  21h
         jc   mem_error
         mov  [cache_seg], ax
 
         call build_row_lut
+        call build_cache_row
         call build_taxi_gfx
+        call build_ai_gfx
 
         mov  word [pos_x], START_X
         mov  word [pos_y], START_Y
@@ -267,6 +319,7 @@ start:
 
         call draw_frame
         call draw_static_text
+        call draw_minimap
 
         call install_handlers
 
@@ -291,6 +344,7 @@ main_loop:
         hlt
         jmp  .limit
 .go:
+frame_start:                            ; (hook for the emulator test)
         mov  ax, [tick_lo]
         mov  bx, ax
         sub  bx, [frame_tick]
@@ -298,16 +352,18 @@ main_loop:
         mov  [frame_tick], ax
 
         call handle_toggles
-        call simulate
+        call simulate                   ; taxi physics + traffic steps
         call game_update
         call update_camera
         call assign_waiting
+        call ai_frame                   ; spawn / despawn, sprite list
 
         call read_timer
         mov  [t0_tick], ax
         mov  [t0_count], bx
         call update_cache
         call ov_draw_all                ; overlays below the taxi
+        call bob_draw_all               ; traffic and particles, too
         call sprite_draw
         call fx_draw                    ; sparks above it
         call elapsed_tenths
@@ -327,6 +383,7 @@ main_loop:
 
         call fx_restore                 ; clean background for the next frame
         call sprite_restore             ; (reverse order of drawing)
+        call bob_restore_all
         call ov_restore_all
 
         call update_hud
@@ -625,7 +682,10 @@ simulate:
         mov  cx, MAX_STEPS
 .l:     push cx
         call phys_step
-        pop  cx
+        xor  byte [ai_phase], 1         ; traffic on every second step (15 Hz)
+        jnz  .na
+        call ai_step
+.na:    pop  cx
         loop .l
 .done:  ret
 
@@ -949,6 +1009,7 @@ move_taxi:
         mov  word [hit_dx], -SPK_DX
 .hx:    call bounce
         mov  [vx], ax
+        call car_bumped
 
 .y:     mov  ax, [vy]                   ; screen y = vy * ASPECT_Y / 256
         mov  cx, ASPECT_Y
@@ -975,6 +1036,7 @@ move_taxi:
         mov  word [hit_dy], -SPK_DY
 .hy:    call bounce
         mov  [vy], ax
+        call car_bumped
         ; fall through
 ; Keep the strongest impact since the last frame and where it happened
 ; (read and cleared by the game once per frame)
@@ -1254,8 +1316,11 @@ base_tile:
         shr  ax, 1                      ; tx >> 2
         add  bx, ax
         mov  al, [city_grid + bx]       ; metatile index
-        mov  ah, 16
-        mul  ah                         ; AX = metatile * 16
+        xor  ah, ah
+        shl  ax, 1
+        shl  ax, 1
+        shl  ax, 1
+        shl  ax, 1                      ; AX = metatile * 16
         mov  bx, dx
         and  bx, 3
         shl  bx, 1
@@ -1365,9 +1430,13 @@ hit_test:
 ; world. Line-exact: for each tile row the sprite covers (at most 2), the
 ; union of the per-line spans (taxi_span; the shape is convex) gives the x
 ; range; every solid tile in it is checked line by line (hit_test).
+; Then the bounding box of the shape (taxi_box) is tested against the AI
+; cars' boxes (hit_car = car + 1 if one is in the way, else 0).
 ; Preserves all registers.
 col_test:
         PUSHALL
+        mov  byte [hit_car], 0
+        mov  [ct_a], bl
         sub  ax, SPR_ANCHOR_X
         and  al, 0FEh                   ; same 2 px rounding as the sprite
         cmp  ax, WORLD_W - SPR_BYTES * 8
@@ -1376,6 +1445,7 @@ col_test:
         cmp  dx, WORLD_H - SPR_H
         ja   .blocked
         mov  [ct_x], ax                 ; sprite x
+        mov  [ct_sy], dx                ; ... and y
         xor  bh, bh
         mov  cl, 5
         shl  bx, cl                     ; angle * SPR_H * 2
@@ -1425,6 +1495,12 @@ col_test:
         and  dx, ~(TILE_H - 1)
         test di, di
         jnz  .band
+        mov  ax, [ct_x]                 ; AI cars: AABB
+        mov  dx, [ct_sy]
+        mov  bl, [ct_a]
+        call taxi_box_at
+        call q_vs_cars
+        jc   .blocked
         POPALL
         clc
         ret
@@ -1437,9 +1513,10 @@ col_test:
 ;  Taxi sprite
 ; =============================================================================
 
-; Pre-shift the 16 raw angles by 0/2/4/6 px into taxi_gfx (ES = DS).
+; Pre-shift the 16 raw angles by 0/2/4/6 px into the graphics segment.
 build_taxi_gfx:
-        mov  di, taxi_gfx
+        mov  es, [cache_seg]
+        mov  di, TAXI_GFX_OFF
         xor  bp, bp                     ; raw offset of the angle
 .ang:   xor  cl, cl                     ; CL = shift in px
 .shf:   mov  bx, bp
@@ -1450,7 +1527,7 @@ build_taxi_gfx:
 %rep SPR_BYTES
         mov  al, [bt_buf + k]
         not  al                         ; keep = NOT mask
-        mov  [di + k], al
+        mov  [es:di + k], al
 %assign k k + 1
 %endrep
         add  di, SPR_BYTES
@@ -1459,7 +1536,7 @@ build_taxi_gfx:
 %assign k 0
 %rep SPR_BYTES
         mov  al, [bt_buf + k]
-        mov  [di + k], al
+        mov  [es:di + k], al
 %assign k k + 1
 %endrep
         add  di, SPR_BYTES
@@ -1496,30 +1573,41 @@ load_shift:
         jmp  .l
 .d:     ret
 
-; Swap the LCD polarity of tiles and taxi (key I). Inverted taxi: inside the
-; mask the ink becomes NOT ink, so ink' = NOT keep AND NOT ink (involution,
-; because ink is a subset of the mask). Forces a full cache redraw.
+; Swap the LCD polarity of tiles, taxi, overlays and traffic (key I).
+; Inverted sprite: inside the mask the ink becomes NOT ink, so ink' = NOT
+; keep AND NOT ink (involution, because ink is a subset of the mask).
+; Forces a full cache redraw.
 invert_gfx:
         mov  si, tile_gfx
         mov  cx, NUM_TILES * 64 / 2
 .t:     not  word [si]
         add  si, 2
         loop .t
-        mov  si, taxi_gfx
+        mov  es, [cache_seg]
+        mov  si, TAXI_GFX_OFF
         mov  cx, SPR_ANGLES * SPR_SHIFTS * SPR_H
 .s:
 %assign k 0
 %rep SPR_BYTES / 2
-        mov  ax, [si + k]
+        mov  ax, [es:si + k]
         not  ax
-        mov  bx, [si + SPR_BYTES + k]
+        mov  bx, [es:si + SPR_BYTES + k]
         not  bx
         and  bx, ax
-        mov  [si + SPR_BYTES + k], bx
+        mov  [es:si + SPR_BYTES + k], bx
 %assign k k + 2
 %endrep
         add  si, 2 * SPR_BYTES
         loop .s
+        mov  si, AI_GFX_OFF             ; traffic: (keep, ink) pairs
+        mov  cx, AI_GFX_BYTES / 2
+.a:     mov  ax, [es:si]
+        not  al
+        not  ah
+        and  ah, al
+        mov  [es:si + 1], ah
+        add  si, 2
+        loop .a
         mov  si, pax_ovl                ; overlays: (keep, ink) pairs
         mov  cx, (ovl_end - pax_ovl) / 2
 .o:     mov  ax, [si]
@@ -1590,7 +1678,7 @@ sprite_draw:
         add  ax, dx
         mov  cx, SPR_FRAME
         mul  cx
-        add  ax, taxi_gfx
+        add  ax, TAXI_GFX_OFF           ; (in the graphics segment = ES)
         mov  si, ax
 
         mov  byte [spr_vis], 1
@@ -1604,8 +1692,8 @@ sprite_draw:
         mov  bx, [spr_col + 2 * k]
         mov  al, [es:di + bx]
         mov  [bp + k], al
-        and  al, [si + k]
-        or   al, [si + SPR_BYTES + k]
+        and  al, [es:si + k]
+        or   al, [es:si + SPR_BYTES + k]
         mov  [es:di + bx], al
 %assign k k + 1
 %endrep
@@ -1659,6 +1747,7 @@ blit_frame:
         jne  .full
 
         call ov_blit_dirty_all
+        call bob_blit_dirty
         mov  ax, [spr_vbx]
         mov  dx, [spr_vy]
         cmp  byte [spr_vis], 0
@@ -1704,6 +1793,7 @@ blit_frame:
         call blit_viewport
 
 .store: call ov_store_prev_all
+        call bob_store_prev
         mov  al, [spr_vis]
         mov  [prev_vis], al
         mov  ax, [spr_vbx]
@@ -2136,8 +2226,8 @@ bar_line:
 ; =============================================================================
 
 ; SI = string for a mode flag: str_on if AL != 0, else str_off
-%macro ONOFF 2                          ; flag, row
-        mov  dx, AT(%2, HUD_VAL)
+%macro ONOFF 2                          ; flag, position
+        mov  dx, %2
         mov  si, str_off
         cmp  byte [%1], 0
         je   %%o
@@ -2176,14 +2266,15 @@ update_hud:
         je   .msg
         mov  byte [name_dirty], 0
         mov  si, [name_ptr]
-        mov  dx, AT(7, HUD_COL)
+        mov  dx, AT(6, HUD_COL)
         call draw_text
 .msg:   cmp  byte [msg_dirty], 0
-        je   .sec
+        je   .map
         mov  byte [msg_dirty], 0
         mov  si, [msg_ptr]
-        mov  dx, AT(11, HUD_COL)
+        mov  dx, AT(10, HUD_COL)
         call draw_text
+.map:   call update_markers
 
         ; once per second: FPS, blit time
 .sec:   mov  ax, [tick_lo]
@@ -2206,13 +2297,13 @@ update_hud:
 .modes: cmp  byte [modes_dirty], 0
         je   .done
         mov  byte [modes_dirty], 0
-        mov  dx, AT(15, HUD_VAL)
+        mov  dx, AT(22, HUD_COL + 6)
         mov  si, str_cap
         cmp  byte [cap_off], 0
         je   .m2
         mov  si, str_off
 .m2:    call print_at
-        ONOFF inv_mode, 16
+        ONOFF inv_mode, AT(22, HUD_COL + 14)
 .done:  ret
 
 ; =============================================================================
@@ -2491,7 +2582,10 @@ crash_fx:
         mov  word [FX(ov_ptr)], 0       ; sparks gone
 .f1:    xor  ax, ax
         xchg ax, [hit_max]              ; strongest impact since the last frame
-        cmp  ax, HIT_HEAVY
+        cmp  ax, HIT_LIGHT
+        jb   .nd
+        call emit_debris                ; (particles, also against AI cars)
+.nd:    cmp  ax, HIT_HEAVY
         jb   .cool
         mov  bx, [hit_px]               ; sparks centred on the impact point
         sub  bx, SPK_WB * 4
@@ -3118,6 +3212,1621 @@ ov_store_prev:
         ret
 
 ; =============================================================================
+;  Traffic: AI cars, pedestrians and particles in SoA pools
+; -----------------------------------------------------------------------------
+;  One AI step every second physics step (15 Hz), driven by the tick count,
+;  so everything is deterministic (decisions from the LFSR).
+;  - Cars drive from tile centre to tile centre. At a centre they pick the
+;    next direction: candidates in LFSR order, legal if the tile has the
+;    attribute bit (0-3: N/E/S/W), the neighbour has the same bit and it is
+;    not straight back (only allowed at a dead end). The car claims the next
+;    tile; a tile that another car holds (current or claimed) is not entered,
+;    so cars keep their distance and never overlap. Before every move and
+;    turn the car's box is tested against the taxi's box (AABB): it waits
+;    instead of touching it.
+;  - Blocked for WAIT_MAX steps out of sight, or WAIT_KILL steps by other
+;    cars anywhere, a car vanishes (no gridlock lasts). The taxi only makes
+;    it wait. When the taxi hits a car (col_test), the taxi bounces like off
+;    a wall (impact -> crash penalties) and the car stands for STUN_STEPS.
+;  - Pedestrians walk on plain sidewalk tiles (WALK, not solid / rough /
+;    road), random turns at tile centres; they cannot be hit: when the taxi
+;    comes close they turn round and run for a second (the taxi is drawn
+;    above them anyway).
+;  - Particles: dust behind the sliding taxi or on rough ground, debris at
+;    crashes.
+;  - New cars / pedestrians appear on a random tile of the ring just outside
+;    the viewport, heading in; anything further than KEEP_X / KEEP_Y outside
+;    is removed.
+; =============================================================================
+
+; AX = tile (AH = ty, AL = tx) -> AL = attribute. Preserves all but AX.
+attr_tw:
+        push bx
+        push cx
+        push dx
+        mov  cl, al
+        xor  ch, ch
+        mov  dl, ah
+        xor  dh, dh
+        call base_tile
+        mov  al, [tile_attr + bx]
+        pop  dx
+        pop  cx
+        pop  bx
+        ret
+
+; AX = tile, BL = direction (0 E, 1 S, 2 W, 3 N) -> AX = neighbour tile,
+; CF = 1 if that is off the map
+step_tile:
+        cmp  bl, 1
+        jb   .e
+        je   .s
+        cmp  bl, 2
+        je   .w
+        sub  ah, 1                      ; N (CF if ty was 0)
+        ret
+.e:     add  al, 1
+        ret
+.s:     add  ah, 1
+        ret
+.w:     sub  al, 1
+        ret
+
+; CX = x, DX = y, AX = distance, BL = direction -> CX / DX moved
+add_dir:
+        cmp  bl, 1
+        jb   .e
+        je   .s
+        cmp  bl, 2
+        je   .w
+        sub  dx, ax
+        ret
+.e:     add  cx, ax
+        ret
+.s:     add  dx, ax
+        ret
+.w:     sub  cx, ax
+        ret
+
+; AX = tile -> CX = centre x, DX = centre y. Clobbers AX.
+tile_centre:
+        mov  dl, ah
+        xor  dh, dh
+        xor  ah, ah
+        mov  cl, 5
+        shl  ax, cl
+        add  ax, TILE_W / 2
+        mov  cl, 4
+        shl  dx, cl
+        add  dx, TILE_H / 2
+        mov  cx, ax
+        ret
+
+; AX = x, DX = y -> AX = tile. Clobbers CL, DX.
+tile_of:
+        mov  cl, 5
+        shr  ax, cl
+        mov  cl, 4
+        shr  dx, cl
+        mov  ah, dl
+        ret
+
+; AX = tile, DI = own car -> CF = 1 if another car holds it (current or
+; claimed tile). Preserves all registers.
+tile_held:
+        push bx
+        push si
+        xor  bx, bx
+        xor  si, si
+.l:     cmp  bx, di
+        je   .n
+        cmp  byte [car_on + bx], 0
+        je   .n
+        cmp  ax, [car_t + si]
+        je   .yes
+        cmp  ax, [car_n + si]
+        je   .yes
+.n:     inc  bx
+        add  si, 2
+        cmp  bx, NCAR
+        jb   .l
+        pop  si
+        pop  bx
+        clc
+        ret
+.yes:   pop  si
+        pop  bx
+        stc
+        ret
+
+; AX = sprite left (even), DX = sprite top, BL = angle -> q_x0..q_y1 = the
+; taxi's collision box. Clobbers BX, CX.
+taxi_box_at:
+        xor  bh, bh
+        shl  bx, 1
+        shl  bx, 1
+        mov  cl, [taxi_box + bx]
+        xor  ch, ch
+        add  cx, ax
+        mov  [q_x0], cx
+        mov  cl, [taxi_box + bx + 1]
+        xor  ch, ch
+        add  cx, ax
+        mov  [q_x1], cx
+        mov  cl, [taxi_box + bx + 2]
+        xor  ch, ch
+        add  cx, dx
+        mov  [q_y0], cx
+        mov  cl, [taxi_box + bx + 3]
+        xor  ch, ch
+        add  cx, dx
+        mov  [q_y1], cx
+        ret
+
+; Box q_x0..q_y1 against the active cars -> CF = 1 and hit_car = car + 1
+; on overlap. Clobbers AX, BX, SI.
+q_vs_cars:
+        xor  bx, bx
+        xor  si, si
+.l:     cmp  byte [car_on + bx], 0
+        je   .n
+        mov  ax, [q_x0]
+        cmp  ax, [car_bx1 + si]
+        jg   .n
+        mov  ax, [q_x1]
+        cmp  ax, [car_bx0 + si]
+        jl   .n
+        mov  ax, [q_y0]
+        cmp  ax, [car_by1 + si]
+        jg   .n
+        mov  ax, [q_y1]
+        cmp  ax, [car_by0 + si]
+        jl   .n
+        inc  bx
+        mov  [hit_car], bl
+        stc
+        ret
+.n:     inc  bx
+        add  si, 2
+        cmp  bx, NCAR
+        jb   .l
+        clc
+        ret
+
+; The taxi ran into an AI car (hit_car = car + 1): it stands for a second.
+; Clobbers BX.
+car_bumped:
+        mov  bl, [hit_car]
+        test bl, bl
+        jz   .r
+        xor  bh, bh
+        mov  byte [car_stun + bx - 1], STUN_STEPS
+.r:     ret
+
+; The taxi's box at its current position -> tb_x0..tb_y1
+taxi_box_now:
+        mov  ax, [pos_x]
+        sub  ax, SPR_ANCHOR_X
+        and  al, 0FEh
+        mov  dx, [pos_y]
+        sub  dx, SPR_ANCHOR_Y
+        mov  bl, [spr_idx]
+        call taxi_box_at
+        push ds
+        pop  es
+        mov  si, q_x0
+        mov  di, tb_x0
+        mov  cx, 4
+        rep  movsw
+        ret
+
+; Box n_x0..n_y1, stretched by a small gap towards direction BL (front
+; only: a car touched from behind can still drive off), against the taxi's
+; box -> CF = 1 if they overlap. Preserves all but AX.
+nb_vs_taxi:
+        push cx
+        push dx
+        push si
+        push di
+        mov  si, [n_x0]
+        mov  di, [n_x1]
+        mov  cx, [n_y0]
+        mov  dx, [n_y1]
+        cmp  bl, 1
+        jb   .e
+        je   .s
+        cmp  bl, 2
+        je   .w
+        sub  cx, GAP_Y                  ; N
+        jmp  .t
+.e:     add  di, GAP_X
+        jmp  .t
+.s:     add  dx, GAP_Y
+        jmp  .t
+.w:     sub  si, GAP_X
+.t:     cmp  si, [tb_x1]
+        jg   .no
+        cmp  di, [tb_x0]
+        jl   .no
+        cmp  cx, [tb_y1]
+        jg   .no
+        cmp  dx, [tb_y0]
+        jl   .no
+        stc
+        jmp  .r
+.no:    clc
+.r:     pop  di
+        pop  si
+        pop  dx
+        pop  cx
+        ret
+
+; CX = x, DX = y, AL = car sprite (type * 4 + direction) -> n_x0..n_y1.
+; Preserves all but AX.
+car_box_at:
+        push bx
+        xor  ah, ah
+        shl  ax, 1
+        shl  ax, 1
+        mov  bx, ax
+        mov  al, [car_boxo + bx]
+        cbw
+        add  ax, cx
+        mov  [n_x0], ax
+        mov  al, [car_boxo + bx + 1]
+        cbw
+        add  ax, cx
+        mov  [n_x1], ax
+        mov  al, [car_boxo + bx + 2]
+        cbw
+        add  ax, dx
+        mov  [n_y0], ax
+        mov  al, [car_boxo + bx + 3]
+        cbw
+        add  ax, dx
+        mov  [n_y1], ax
+        pop  bx
+        ret
+
+; n_x0..n_y1 -> box of car SI / 2
+car_set_box:
+        mov  ax, [n_x0]
+        mov  [car_bx0 + si], ax
+        mov  ax, [n_x1]
+        mov  [car_bx1 + si], ax
+        mov  ax, [n_y0]
+        mov  [car_by0 + si], ax
+        mov  ax, [n_y1]
+        mov  [car_by1 + si], ax
+        ret
+
+; CF = 1 if the box of car SI / 2 touches the viewport
+car_visible:
+        mov  ax, [car_bx1 + si]
+        cmp  ax, [cam_x]
+        jl   .no
+        mov  ax, [cam_x]
+        add  ax, VP_W - 1
+        cmp  ax, [car_bx0 + si]
+        jl   .no
+        mov  ax, [car_by1 + si]
+        cmp  ax, [cam_y]
+        jl   .no
+        mov  ax, [cam_y]
+        add  ax, VP_H - 1
+        cmp  ax, [car_by0 + si]
+        jl   .no
+        stc
+        ret
+.no:    clc
+        ret
+
+; --- One AI step (15 Hz) --------------------------------------------------------
+ai_step:
+        cmp  byte [ai_off], 0
+        je   .on
+        push ds                         ; debug switch: no cars, no pedestrians
+        pop  es
+        xor  al, al
+        mov  di, car_on
+        mov  cx, NCAR
+        rep  stosb
+        mov  di, ped_on
+        mov  cx, NPED
+        rep  stosb
+        jmp  .parts
+.on:    call taxi_box_now
+        xor  di, di
+        xor  si, si
+.c:     cmp  byte [car_on + di], 0
+        je   .cn
+        call car_step
+.cn:    inc  di
+        add  si, 2
+        cmp  di, NCAR
+        jb   .c
+        xor  di, di
+        xor  si, si
+.p:     cmp  byte [ped_on + di], 0
+        je   .pn
+        call ped_step
+.pn:    inc  di
+        add  si, 2
+        cmp  di, NPED
+        jb   .p
+.parts: call part_step
+        call emit_dust
+        mov  byte [ai_spawn], 1
+        ret
+
+; Car DI (SI = 2 * DI): stunned, choose a direction at a tile centre, move
+car_step:
+        cmp  byte [car_stun + di], 0
+        je   .go
+        dec  byte [car_stun + di]
+        ret
+.go:    cmp  byte [car_left + di], 0
+        jne  .move
+        call car_decide
+        jnc  .move
+        test al, al
+        jz   .r                         ; dead end: removed
+        jmp  car_blocked
+.move:  mov  bl, [car_type + di]        ; speed of the type (8.8 per step)
+        xor  bh, bh
+        shl  bx, 1
+        mov  ax, [car_vh + bx]
+        test byte [car_dir + di], 1
+        jz   .h
+        mov  ax, [car_vv + bx]          ; N / S: in lines
+.h:     add  al, [car_frac + di]
+        adc  ah, 0
+        mov  [m_frac], al
+        mov  al, ah
+        xor  ah, ah                     ; AX = whole px / lines this step
+        cmp  al, [car_left + di]
+        jbe  .m1
+        mov  al, [car_left + di]        ; stop exactly at the centre
+.m1:    mov  [m_inc], al
+        mov  cx, [car_x + si]
+        mov  dx, [car_y + si]
+        mov  bl, [car_dir + di]
+        call add_dir
+        mov  al, [car_type + di]
+        shl  al, 1
+        shl  al, 1
+        add  al, bl
+        call car_box_at
+        call nb_vs_taxi
+        jnc  .ok
+        mov  al, 2                      ; would touch the taxi: wait
+        jmp  car_blocked
+.ok:    mov  [car_x + si], cx
+        mov  [car_y + si], dx
+        mov  al, [m_frac]
+        mov  [car_frac + di], al
+        mov  al, [m_inc]
+        sub  [car_left + di], al
+        jnz  .nb
+        mov  ax, [car_n + si]           ; arrived at the claimed tile
+        mov  [car_t + si], ax
+.nb:    call car_set_box
+        mov  byte [car_wait + di], 0
+.r:     ret
+
+; Car DI could not move: AL = 1 blocked by a car, 2 by the taxi. After
+; WAIT_MAX steps it vanishes if out of sight; blocked by cars for WAIT_KILL
+; steps it vanishes anyway. The taxi only makes it wait (counter held).
+car_blocked:
+        mov  ah, [car_wait + di]
+        inc  ah
+        cmp  al, 2
+        jne  .c
+        cmp  ah, WAIT_MAX
+        jbe  .c
+        mov  ah, WAIT_MAX
+.c:     mov  [car_wait + di], ah
+        cmp  ah, WAIT_MAX
+        jb   .r
+        cmp  ah, WAIT_KILL
+        jae  .gone
+        call car_visible
+        jc   .r
+.gone:  mov  byte [car_on + di], 0
+        inc  word [car_giveups]
+.r:     ret
+
+; Car DI at a tile centre: pick and claim the next tile. -> CF = 0: go on;
+; CF = 1: AL = 1 (legal tiles held by cars), 2 (taxi in the way), 0 (dead
+; end: car removed)
+car_decide:
+        mov  ax, [car_t + si]
+        call attr_tw
+        and  al, 0Fh
+        mov  [d_bits], al
+        mov  byte [d_why], 0
+        call lfsr_next
+        and  al, 3
+        mov  [d_try], al
+        mov  al, [car_dir + di]
+        xor  al, 2
+        mov  [d_rev], al
+        mov  cx, 4
+.t:     mov  bl, [d_try]
+        cmp  bl, [d_rev]
+        je   .n
+        push cx
+        call car_try
+        pop  cx
+        jnc  .go
+.n:     inc  byte [d_try]
+        and  byte [d_try], 3
+        loop .t
+        cmp  byte [d_why], 0
+        jne  .wait                      ; legal, but blocked: wait
+        mov  bl, [d_rev]                ; dead end: back if the lane allows
+        call car_try
+        jnc  .go
+        cmp  byte [d_why], 0
+        jne  .wait
+        mov  byte [car_on + di], 0      ; no way on at all
+        xor  al, al
+        stc
+        ret
+.wait:  mov  al, [d_why]
+        stc
+        ret
+.go:    mov  [car_n + si], ax           ; BL = direction, AX = next tile
+        mov  [car_dir + di], bl
+        mov  al, TILE_W
+        test bl, 1
+        jz   .w
+        mov  al, TILE_H
+.w:     mov  [car_left + di], al
+        call car_set_box                ; (box in the new direction)
+        clc
+        ret
+
+; Car DI, direction BL -> CF = 0: legal and free, AX = next tile, n_x0.. =
+; the car's box turned to BL; CF = 1: not possible (d_why = 1 / 2 if legal
+; but held by a car / blocked by the taxi). Preserves BX, SI, DI.
+car_try:
+        push bx
+        xor  bh, bh
+        mov  al, [dirbit + bx]
+        pop  bx
+        test al, [d_bits]
+        jz   .no
+        mov  [d_bit], al
+        mov  ax, [car_t + si]
+        call step_tile
+        jc   .no
+        mov  [d_next], ax
+        call attr_tw
+        test al, [d_bit]
+        jz   .no
+        mov  ax, [d_next]
+        call tile_held
+        jc   .car
+        mov  cx, [car_x + si]
+        mov  dx, [car_y + si]
+        mov  al, [car_type + di]
+        shl  al, 1
+        shl  al, 1
+        add  al, bl
+        call car_box_at
+        call nb_vs_taxi
+        jc   .taxi
+        mov  ax, [d_next]
+        clc
+        ret
+.car:   mov  byte [d_why], 1
+        stc
+        ret
+.taxi:  mov  byte [d_why], 2
+.no:    stc
+        ret
+
+; Pedestrian DI (SI = 2 * DI)
+ped_step:
+        cmp  byte [ped_flee + di], 0
+        je   .near
+        dec  byte [ped_flee + di]
+        jmp  .go
+.near:  mov  ax, [ped_x + si]           ; taxi close: turn round and run
+        mov  dx, [ped_y + si]
+        mov  cx, [tb_x0]
+        sub  cx, FLEE_X
+        cmp  ax, cx
+        jl   .go
+        mov  cx, [tb_x1]
+        add  cx, FLEE_X
+        cmp  ax, cx
+        jg   .go
+        mov  cx, [tb_y0]
+        sub  cx, FLEE_Y
+        cmp  dx, cx
+        jl   .go
+        mov  cx, [tb_y1]
+        add  cx, FLEE_Y
+        cmp  dx, cx
+        jg   .go
+        mov  byte [ped_flee + di], FLEE_STEPS
+        xor  byte [ped_dir + di], 2
+        mov  al, [ped_left + di]        ; back to the centre just left
+        test al, al
+        jz   .go
+        neg  al
+        add  al, TILE_W
+        test byte [ped_dir + di], 1
+        jz   .lw
+        sub  al, TILE_W - TILE_H
+.lw:    mov  [ped_left + di], al
+.go:    cmp  byte [ped_left + di], 0
+        jne  .move
+        call ped_decide
+        cmp  byte [ped_left + di], 0
+        je   .r                         ; nowhere to go: stand
+.move:  mov  ax, PED_V
+        test byte [ped_dir + di], 1
+        jz   .h
+        mov  ax, PED_VV
+.h:     cmp  byte [ped_flee + di], 0
+        je   .s
+        shl  ax, 1
+.s:     add  al, [ped_frac + di]
+        adc  ah, 0
+        mov  [ped_frac + di], al
+        mov  al, ah
+        xor  ah, ah
+        cmp  al, [ped_left + di]
+        jbe  .m1
+        mov  al, [ped_left + di]
+.m1:    sub  [ped_left + di], al
+        mov  cx, [ped_x + si]
+        mov  dx, [ped_y + si]
+        mov  bl, [ped_dir + di]
+        call add_dir
+        mov  [ped_x + si], cx
+        mov  [ped_y + si], dx
+        inc  byte [ped_anim + di]       ; legs swap every 4 steps (2 fleeing)
+        cmp  byte [ped_flee + di], 0
+        je   .r
+        inc  byte [ped_anim + di]
+.r:     ret
+
+; Pedestrian DI at a tile centre: random walkable neighbour, not back unless
+; it is a dead end; none at all: it stands (ped_left stays 0)
+ped_decide:
+        mov  ax, [ped_x + si]
+        mov  dx, [ped_y + si]
+        call tile_of
+        mov  [p_cur], ax
+        call lfsr_next
+        and  al, 3
+        mov  [d_try], al
+        mov  al, [ped_dir + di]
+        xor  al, 2
+        mov  [d_rev], al
+        mov  cx, 4
+.t:     mov  bl, [d_try]
+        cmp  bl, [d_rev]
+        je   .n
+        call ped_try
+        jnc  .go
+.n:     inc  byte [d_try]
+        and  byte [d_try], 3
+        loop .t
+        mov  bl, [d_rev]
+        call ped_try
+        jnc  .go
+        ret
+.go:    mov  [ped_dir + di], bl
+        mov  al, TILE_W
+        test bl, 1
+        jz   .w
+        mov  al, TILE_H
+.w:     mov  [ped_left + di], al
+        ret
+
+; BL = direction -> CF = 0 if the neighbour of p_cur is a plain sidewalk
+ped_try:
+        mov  ax, [p_cur]
+        call step_tile
+        jc   .no
+        call attr_tw
+        and  al, 0F0h
+        cmp  al, ATTR_WALK
+        jne  .no
+        clc
+        ret
+.no:    stc
+        ret
+
+; --- Particles ------------------------------------------------------------------
+part_step:
+        xor  bx, bx
+        xor  si, si
+.l:     cmp  byte [part_life + bx], 0
+        je   .n
+        dec  byte [part_life + bx]
+        mov  al, [part_vx + bx]
+        cbw
+        add  [part_x + si], ax
+        mov  al, [part_vy + bx]
+        cbw
+        add  [part_y + si], ax
+.n:     inc  bx
+        add  si, 2
+        cmp  bx, NPART
+        jb   .l
+        ret
+
+; AL = kind, AH = life, CX = x, DX = y, BL = vx, BH = vy (per AI step) ->
+; the oldest particle slot (round robin). Preserves all but AX.
+part_emit:
+        push si
+        mov  si, [part_next]
+        inc  si
+        and  si, NPART - 1
+        mov  [part_next], si
+        mov  [part_kind + si], al
+        mov  [part_life + si], ah
+        mov  [part_vx + si], bl
+        mov  [part_vy + si], bh
+        shl  si, 1
+        mov  [part_x + si], cx
+        mov  [part_y + si], dx
+        pop  si
+        ret
+
+; Dust behind the taxi when it slides fast or drives on rough ground
+emit_dust:
+        mov  ax, [v_fwd]
+        call abs_ax
+        cmp  ax, DUST_V
+        jb   .r
+        mov  ax, [v_lat]
+        call abs_ax
+        cmp  ax, DUST_LAT
+        jae  .go
+        call ground_attr
+        test dl, ATTR_SOFT
+        jz   .r
+.go:    mov  ax, [fy]                   ; 24 px behind: f * 3/16 (lines: f * 5/64)
+        mov  cl, 4
+        sar  ax, cl
+        mov  bx, ax
+        mov  cl, 2
+        sar  ax, cl
+        add  ax, bx
+        mov  dx, [pos_y]
+        sub  dx, ax
+        mov  ax, [fx]
+        mov  cl, 3
+        sar  ax, cl
+        mov  bx, ax
+        sar  ax, 1
+        add  ax, bx
+        mov  cx, [pos_x]
+        sub  cx, ax
+        xor  bx, bx
+        mov  ax, (DUST_LIFE << 8) | PART_DUST
+        jmp  part_emit
+.r:     ret
+
+; Four bits of debris flying off the impact point (hit_px, hit_py).
+; Preserves AX.
+emit_debris:
+        push ax
+        mov  cx, [hit_px]
+        mov  dx, [hit_py]
+        mov  si, debris_v
+.l:     mov  bx, [si]
+        mov  ax, (DEBRIS_LIFE << 8) | PART_DEBRIS
+        call part_emit
+        add  si, 2
+        cmp  si, debris_v + 8
+        jb   .l
+        pop  ax
+        ret
+
+; --- Once per frame (after the camera): despawn, spawn, sprite list ------------
+ai_frame:
+        cmp  byte [ai_off], 0
+        jne  .bobs
+        call despawn_far
+        cmp  byte [ai_spawn], 0
+        je   .bobs
+        mov  byte [ai_spawn], 0         ; at most one of each per AI step
+        call car_spawn
+        call ped_spawn
+.bobs:  jmp  bob_build
+
+; AX = x, DX = y -> CF = 1 inside the area kept around the viewport
+in_keep:
+        cmp  ax, [k_x0]
+        jl   .no
+        cmp  ax, [k_x1]
+        jg   .no
+        cmp  dx, [k_y0]
+        jl   .no
+        cmp  dx, [k_y1]
+        jg   .no
+        stc
+        ret
+.no:    clc
+        ret
+
+despawn_far:
+        mov  ax, [cam_x]
+        sub  ax, KEEP_X
+        mov  [k_x0], ax
+        add  ax, VP_W + 2 * KEEP_X
+        mov  [k_x1], ax
+        mov  ax, [cam_y]
+        sub  ax, KEEP_Y
+        mov  [k_y0], ax
+        add  ax, VP_H + 2 * KEEP_Y
+        mov  [k_y1], ax
+        xor  bx, bx
+        xor  si, si
+.c:     cmp  byte [car_on + bx], 0
+        je   .cn
+        mov  ax, [car_x + si]
+        mov  dx, [car_y + si]
+        call in_keep
+        jc   .cn
+        mov  byte [car_on + bx], 0
+.cn:    inc  bx
+        add  si, 2
+        cmp  bx, NCAR
+        jb   .c
+        xor  bx, bx
+        xor  si, si
+.p:     cmp  byte [ped_on + bx], 0
+        je   .pn
+        mov  ax, [ped_x + si]
+        mov  dx, [ped_y + si]
+        call in_keep
+        jc   .pn
+        mov  byte [ped_on + bx], 0
+.pn:    inc  bx
+        add  si, 2
+        cmp  bx, NPED
+        jb   .p
+        ret
+
+; A random tile just outside the viewport and the direction into it:
+; BL = 0 (E): column left of the viewport, 1 (S): row above it, 2 (W):
+; column right of it, 3 (N): row below it. -> AX = tile, CF = 1 if none
+; (off the map, or the random offset missed the viewport's extent)
+ring_tile:
+        call lfsr_next
+        mov  bl, al
+        and  bl, 3
+        mov  dl, ah
+        and  dx, 15                     ; DX = random offset
+        test bl, 1
+        jnz  .ns
+        cmp  dx, VP_H / TILE_H          ; 12 tile rows touch the viewport
+        ja   .fail
+        mov  ax, [cam_y]
+        mov  cl, 4
+        shr  ax, cl
+        add  dx, ax                     ; DX = ty
+        mov  ax, [cam_x]
+        mov  cl, 5
+        test bl, 2
+        jnz  .w
+        shr  ax, cl
+        dec  ax                         ; heading E: column left of it
+        jmp  .xy
+.w:     add  ax, VP_W - 1
+        shr  ax, cl
+        inc  ax                         ; heading W: column right of it
+        jmp  .xy
+.ns:    cmp  dx, VP_W / TILE_W          ; 15 tile columns
+        ja   .fail
+        mov  ax, [cam_x]
+        mov  cl, 5
+        shr  ax, cl
+        add  ax, dx
+        push ax                         ; tx
+        mov  ax, [cam_y]
+        mov  cl, 4
+        test bl, 2
+        jnz  .n
+        shr  ax, cl
+        dec  ax                         ; heading S: row above
+        jmp  .y
+.n:     add  ax, VP_H - 1
+        shr  ax, cl
+        inc  ax                         ; heading N: row below
+.y:     mov  dx, ax
+        pop  ax
+.xy:    cmp  ax, 255                    ; AX = tx, DX = ty
+        ja   .fail                      ; (unsigned: also -1)
+        cmp  dx, 255
+        ja   .fail
+        mov  ah, dl
+        clc
+        ret
+.fail:  stc
+        ret
+
+; A new car on a ring tile whose lane leads into the viewport
+car_spawn:
+        xor  di, di
+.f:     cmp  byte [car_on + di], 0
+        je   .free
+        inc  di
+        cmp  di, NCAR
+        jb   .f
+        ret
+.free:  mov  si, di
+        shl  si, 1
+        call ring_tile                  ; AX = tile, BL = direction
+        jc   .r
+        mov  [d_next], ax
+        push bx
+        xor  bh, bh
+        mov  cl, [dirbit + bx]
+        pop  bx
+        call attr_tw
+        test al, cl
+        jz   .r                         ; no lane in that direction
+        mov  ax, [d_next]
+        call tile_held
+        jc   .r
+        mov  [car_t + si], ax
+        mov  [car_n + si], ax
+        mov  [car_dir + di], bl
+        call tile_centre
+        mov  [car_x + si], cx
+        mov  [car_y + si], dx
+        call lfsr_next
+        and  al, 3
+        cmp  al, AI_CAR_TYPES
+        jb   .t
+        xor  al, al                     ; (sedans twice as common)
+.t:     mov  [car_type + di], al
+        shl  al, 1
+        shl  al, 1
+        add  al, bl
+        call car_box_at
+        call car_set_box
+        xor  al, al
+        mov  [car_left + di], al
+        mov  [car_frac + di], al
+        mov  [car_stun + di], al
+        mov  [car_wait + di], al
+        mov  byte [car_on + di], 1
+        inc  word [car_spawns]
+.r:     ret
+
+; A new pedestrian on a ring tile with a plain sidewalk
+ped_spawn:
+        xor  di, di
+.f:     cmp  byte [ped_on + di], 0
+        je   .free
+        inc  di
+        cmp  di, NPED
+        jb   .f
+        ret
+.free:  mov  si, di
+        shl  si, 1
+        call ring_tile
+        jc   .r
+        mov  [p_cur], ax
+        call attr_tw
+        and  al, 0F0h
+        cmp  al, ATTR_WALK
+        jne  .r
+        mov  ax, [p_cur]
+        call tile_centre
+        mov  [ped_x + si], cx
+        mov  [ped_y + si], dx
+        mov  [ped_dir + di], bl
+        call lfsr_next
+        mov  [ped_anim + di], al        ; random leg phase
+        xor  al, al
+        mov  [ped_left + di], al
+        mov  [ped_frac + di], al
+        mov  [ped_flee + di], al
+        mov  byte [ped_on + di], 1
+        inc  word [ped_spawns]
+.r:     ret
+
+; --- Sprite list ("bobs"): image, position and size per slot --------------------
+; AL = sprite (ai_desc index), CX = anchor x, DX = anchor y, BX = slot.
+; The sprite is centred on the anchor, its left edge rounded to 2 px (the
+; pre-shift step). Preserves BX, SI, DI.
+bob_set:
+        push si
+        push bx
+        xor  ah, ah
+        mov  si, ax
+        shl  si, 1
+        shl  si, 1
+        shl  si, 1
+        add  si, ai_desc                ; SI -> descriptor
+        mov  ax, [si + 6]               ; AL = width in bytes, AH = lines
+        mov  [bob_wb + bx], al
+        mov  [bob_h + bx], ah
+        shl  bx, 1
+        mov  al, ah                     ; top = y - lines / 2
+        shr  al, 1
+        xor  ah, ah
+        sub  dx, ax
+        mov  [bob_y + bx], dx
+        mov  al, [si + 6]               ; left = x - raw width / 2
+        dec  al
+        shl  al, 1
+        shl  al, 1
+        sub  cx, ax
+        and  cl, 0FEh
+        mov  ax, cx
+        sar  ax, 1
+        sar  ax, 1
+        sar  ax, 1
+        mov  [bob_bx + bx], ax          ; byte column
+        mov  ax, [si + 2]               ; frame = pre-shift (x & 6) / 2
+        add  ax, AI_GFX_OFF
+        and  cx, 6
+        jz   .f
+.s:     add  ax, [si + 4]
+        sub  cx, 2
+        jnz  .s
+.f:     mov  [bob_img + bx], ax
+        pop  bx
+        pop  si
+        ret
+
+; CX = anchor x, DX = anchor y -> CF = 1 if a sprite there may touch the
+; viewport (margin: half the widest / tallest sprite + the 2 px rounding)
+near_view:
+        cmp  cx, [v_x0]
+        jl   .no
+        cmp  cx, [v_x1]
+        jg   .no
+        cmp  dx, [v_y0]
+        jl   .no
+        cmp  dx, [v_y1]
+        jg   .no
+        stc
+        ret
+.no:    clc
+        ret
+
+bob_build:
+        mov  ax, [cam_x]                ; objects far outside are skipped
+        sub  ax, VIEW_MX
+        mov  [v_x0], ax
+        add  ax, VP_W + 2 * VIEW_MX
+        mov  [v_x1], ax
+        mov  ax, [cam_y]
+        sub  ax, VIEW_MY
+        mov  [v_y0], ax
+        add  ax, VP_H + 2 * VIEW_MY
+        mov  [v_y1], ax
+        xor  bx, bx                     ; cars: slots 0..NCAR-1
+        xor  si, si
+.c:     mov  word [bob_img + si], 0
+        cmp  byte [car_on + bx], 0
+        je   .cn
+        mov  cx, [car_x + si]
+        mov  dx, [car_y + si]
+        call near_view
+        jnc  .cn
+        mov  al, [car_type + bx]
+        shl  al, 1
+        shl  al, 1
+        add  al, [car_dir + bx]
+        call bob_set
+.cn:    inc  bx
+        add  si, 2
+        cmp  bx, NCAR
+        jb   .c
+        xor  di, di                     ; pedestrians: legs swap every 4 steps
+.p:     mov  word [bob_img + si], 0
+        cmp  byte [ped_on + di], 0
+        je   .pn
+        shl  di, 1
+        mov  cx, [ped_x + di]
+        mov  dx, [ped_y + di]
+        shr  di, 1
+        call near_view
+        jnc  .pn
+        mov  al, [ped_anim + di]
+        shr  al, 1
+        shr  al, 1
+        and  al, 1
+        add  al, AI_SPR_PED
+        call bob_set
+.pn:    inc  bx
+        inc  di
+        add  si, 2
+        cmp  di, NPED
+        jb   .p
+        xor  di, di                     ; particles: dust shrinks with age
+.q:     mov  word [bob_img + si], 0
+        mov  al, [part_life + di]
+        test al, al
+        jz   .qn
+        mov  ah, [part_kind + di]
+        cmp  ah, PART_DUST
+        jne  .k
+        cmp  al, 5
+        jae  .k                         ; big puff (AH = 0)
+        inc  ah
+        cmp  al, 3
+        jae  .k
+        inc  ah                         ; small
+.k:     mov  al, ah
+        add  al, AI_SPR_PART
+        shl  di, 1
+        mov  cx, [part_x + di]
+        mov  dx, [part_y + di]
+        shr  di, 1
+        call bob_set
+.qn:    inc  bx
+        inc  di
+        add  si, 2
+        cmp  di, NPART
+        jb   .q
+        ret
+
+; --- Sprite slots composited into the tile cache --------------------------------
+; Each visible slot is clipped to the viewport and drawn with AND/OR into the
+; cache ring; the bytes underneath go onto a save stack (bob_save) and are
+; put back in reverse order after the blit. The clipped rectangle (viewport
+; bytes / lines) is kept for the restore and the dirty-rectangle blit.
+bob_draw_all:
+        mov  es, [cache_seg]
+        mov  ax, [cam_x]
+        mov  cl, 3
+        shr  ax, cl
+        mov  [b_vb0], ax                ; viewport's left byte column (world)
+        mov  cl, CACHE_PITCH
+        div  cl
+        mov  [b_col0], ah               ; ... its ring column
+        mov  ax, [cam_y]
+        mov  cl, CACHE_LINES
+        div  cl
+        mov  [b_line0], ah              ; ring line of the viewport's top
+        mov  bp, bob_save
+        xor  bx, bx
+.k:     mov  byte [bob_vis + bx], 0
+        mov  si, bx
+        shl  si, 1
+        cmp  word [bob_img + si], 0
+        je   .n
+        push bx
+        call bob_draw
+        pop  bx
+.n:     inc  bx
+        cmp  bx, NBOB
+        jb   .k
+        ret
+
+; AL = viewport byte column, AH = viewport line, CL = width in bytes ->
+; b_lo = cache offset of that line, b_colw = ring column, b_n1 / b_n2 =
+; bytes before / after the ring's right edge. Clobbers AX, BX, DX.
+bob_cache_pos:
+        push cx
+        mov  dl, ah
+        xor  dh, dh
+        xor  ah, ah
+        mov  bl, [b_line0]
+        xor  bh, bh
+        add  bx, dx
+        cmp  bx, CACHE_LINES
+        jb   .l
+        sub  bx, CACHE_LINES
+.l:     shl  bx, 1
+        mov  bx, [cache_row + bx]
+        mov  [b_lo], bx
+        add  al, [b_col0]
+        cmp  al, CACHE_PITCH
+        jb   .c
+        sub  al, CACHE_PITCH
+.c:     mov  [b_colw], ax
+        mov  dx, CACHE_PITCH
+        sub  dx, ax
+        xor  ch, ch
+        cmp  dx, cx
+        jbe  .s
+        mov  dx, cx
+.s:     mov  [b_n1], dx
+        sub  cx, dx
+        mov  [b_n2], cx
+        pop  cx
+        ret
+
+; Slot BX (SI = 2 * BX); BP = save stack (advanced). ES = graphics segment.
+bob_draw:
+        mov  ax, [bob_bx + si]          ; --- clip horizontally ---
+        sub  ax, [b_vb0]                ; AX = viewport byte column (signed)
+        mov  cl, [bob_wb + bx]
+        xor  ch, ch
+        xor  dx, dx                     ; DX = bytes cut off on the left
+        test ax, ax
+        jns  .x1
+        sub  dx, ax
+        cmp  dx, cx
+        jae  .out
+        xor  ax, ax
+.x1:    cmp  ax, VP_WB
+        jge  .out
+        mov  [b_skx], dl
+        mov  [b_vbx], al
+        sub  cx, dx
+        mov  dx, VP_WB
+        sub  dx, ax
+        cmp  cx, dx
+        jbe  .x2
+        mov  cx, dx
+.x2:    mov  [b_vw], cl
+        mov  ax, [bob_y + si]           ; --- clip vertically ---
+        sub  ax, [cam_y]
+        mov  cl, [bob_h + bx]
+        xor  ch, ch
+        xor  dx, dx
+        test ax, ax
+        jns  .y1
+        sub  dx, ax
+        cmp  dx, cx
+        jae  .out
+        xor  ax, ax
+.y1:    cmp  ax, VP_H
+        jge  .out
+        mov  [b_sky], dl
+        mov  [b_vy], al
+        sub  cx, dx
+        mov  dx, VP_H
+        sub  dx, ax
+        cmp  cx, dx
+        jbe  .y2
+        mov  cx, dx
+.y2:    mov  [b_vh], cl
+        mov  byte [bob_vis + bx], 1     ; --- visible: keep the rectangle ---
+        mov  [bob_sav + si], bp
+        mov  di, bx
+        shl  di, 1
+        shl  di, 1
+        mov  ax, [b_vbx]
+        mov  [bob_rect + di], ax
+        mov  ax, [b_vw]
+        mov  [bob_rect + di + 2], ax
+        xor  ax, ax                     ; source: image + (cut lines * width
+        cmp  [b_sky], al                ;   + cut bytes) * 2
+        je   .s1
+        mov  al, [b_sky]
+        mul  byte [bob_wb + bx]         ; (only at the viewport's top edge)
+.s1:    add  al, [b_skx]
+        adc  ah, 0
+        shl  ax, 1
+        add  ax, [bob_img + si]
+        mov  [b_src], ax
+        mov  al, [bob_wb + bx]
+        sub  al, [b_vw]
+        xor  ah, ah
+        shl  ax, 1
+        mov  [b_sadd], ax               ; source bytes skipped per line
+        mov  al, [b_vbx]
+        mov  ah, [b_vy]
+        mov  cl, [b_vw]
+        call bob_cache_pos
+        mov  si, [b_src]
+        mov  dl, [b_vh]
+.ln:    mov  di, [b_lo]
+        add  di, [b_colw]
+        mov  cx, [b_n1]
+.b1:    mov  bl, [es:di]                ; background -> save stack (SS = DS)
+        mov  [bp], bl
+        inc  bp
+        es lodsw                        ; AL = keep, AH = ink
+        and  al, bl
+        or   al, ah
+        stosb
+        loop .b1
+        mov  cx, [b_n2]                 ; rest after the ring's right edge
+        jcxz .eol
+        mov  di, [b_lo]
+.b2:    mov  bl, [es:di]
+        mov  [bp], bl
+        inc  bp
+        es lodsw
+        and  al, bl
+        or   al, ah
+        stosb
+        loop .b2
+.eol:   add  si, [b_sadd]
+        mov  ax, [b_lo]
+        add  ax, CACHE_PITCH
+        cmp  ax, CACHE_BYTES
+        jb   .nw
+        xor  ax, ax
+.nw:    mov  [b_lo], ax
+        dec  dl
+        jnz  .ln
+.out:   ret
+
+bob_restore_all:
+        mov  es, [cache_seg]
+        mov  bx, NBOB - 1
+.k:     cmp  byte [bob_vis + bx], 0
+        je   .n
+        push bx
+        call bob_restore
+        pop  bx
+.n:     dec  bx
+        jns  .k
+        ret
+
+; Slot BX: saved background back into the cache
+bob_restore:
+        mov  si, bx
+        shl  si, 1
+        mov  di, si
+        shl  di, 1
+        mov  ax, [bob_rect + di]        ; AL = column, AH = line
+        mov  cx, [bob_rect + di + 2]    ; CL = width, CH = lines
+        push cx
+        call bob_cache_pos
+        pop  cx
+        mov  si, [bob_sav + si]
+        mov  dl, ch
+.ln:    mov  di, [b_lo]
+        add  di, [b_colw]
+        mov  cx, [b_n1]
+        rep  movsb
+        mov  di, [b_lo]
+        mov  cx, [b_n2]
+        rep  movsb
+        mov  ax, [b_lo]
+        add  ax, CACHE_PITCH
+        cmp  ax, CACHE_BYTES
+        jb   .nw
+        xor  ax, ax
+.nw:    mov  [b_lo], ax
+        dec  dl
+        jnz  .ln
+        ret
+
+; Camera unchanged: blit the old and new rectangle (their union) of every
+; slot that appeared, vanished, moved or changed its image
+bob_blit_dirty:
+        xor  bx, bx
+.k:     mov  dl, [bob_vis + bx]
+        mov  dh, [bobp_vis + bx]
+        mov  al, dl
+        or   al, dh
+        jz   .n
+        mov  di, bx
+        shl  di, 1
+        shl  di, 1
+        cmp  dl, dh
+        jne  .chg
+        mov  si, bx
+        shl  si, 1
+        mov  ax, [bob_img + si]
+        cmp  ax, [bobp_img + si]
+        jne  .chg
+        mov  ax, [bob_rect + di]
+        cmp  ax, [bobp_rect + di]
+        jne  .chg
+        mov  ax, [bob_rect + di + 2]
+        cmp  ax, [bobp_rect + di + 2]
+        je   .n
+.chg:   push bx
+        call bob_dirty1
+        pop  bx
+.n:     inc  bx
+        cmp  bx, NBOB
+        jb   .k
+        ret
+
+; DL = visible now, DH = before, DI = 4 * slot -> blit the union
+bob_dirty1:
+        test dl, dl
+        jz   .prev
+        mov  al, [bob_rect + di]        ; AL, AH = left, top; CL, CH = right, bottom
+        mov  ah, [bob_rect + di + 1]
+        mov  cl, al
+        add  cl, [bob_rect + di + 2]
+        mov  ch, ah
+        add  ch, [bob_rect + di + 3]
+        test dh, dh
+        jz   .blit
+        mov  bl, [bobp_rect + di]
+        cmp  bl, al
+        jae  .u1
+        mov  al, bl
+.u1:    mov  bh, [bobp_rect + di + 1]
+        cmp  bh, ah
+        jae  .u2
+        mov  ah, bh
+.u2:    add  bl, [bobp_rect + di + 2]
+        cmp  bl, cl
+        jbe  .u3
+        mov  cl, bl
+.u3:    add  bh, [bobp_rect + di + 3]
+        cmp  bh, ch
+        jbe  .blit
+        mov  ch, bh
+        jmp  .blit
+.prev:  mov  al, [bobp_rect + di]
+        mov  ah, [bobp_rect + di + 1]
+        mov  cl, al
+        add  cl, [bobp_rect + di + 2]
+        mov  ch, ah
+        add  ch, [bobp_rect + di + 3]
+.blit:  mov  dl, ah
+        xor  dh, dh                     ; DX = line
+        mov  bl, ch
+        sub  bl, ah
+        xor  bh, bh                     ; BX = lines
+        sub  cl, al
+        xor  ch, ch                     ; CX = bytes
+        xor  ah, ah                     ; AX = column
+        jmp  blit_rect
+
+; This frame's slot state -> previous (vis, image, rectangle; contiguous)
+bob_store_prev:
+        push ds
+        pop  es
+        mov  si, bob_vis
+        mov  di, bobp_vis
+        mov  cx, (bobp_vis - bob_vis) / 2
+        rep  movsw
+        ret
+
+; cache_row[l] = l * CACHE_PITCH
+build_cache_row:
+        push ds
+        pop  es
+        mov  di, cache_row
+        xor  ax, ax
+        mov  cx, CACHE_LINES
+.l:     stosw
+        add  ax, CACHE_PITCH
+        loop .l
+        ret
+
+; Pre-shift the traffic sprites (ai_desc: raw lines of mask + ink bytes) by
+; 0/2/4/6 px into (keep, ink) pairs in the graphics segment
+build_ai_gfx:
+        mov  es, [cache_seg]
+        mov  bp, ai_desc
+        mov  byte [bt_k], AI_SPRITES
+.spr:   mov  di, [bp + 2]
+        add  di, AI_GFX_OFF
+        xor  cl, cl                     ; CL = shift (px)
+.shf:   mov  si, [bp]
+        mov  al, [bp + 7]
+        mov  [bt_lines], al
+.line:  mov  dl, [bp + 6]
+        dec  dl                         ; DL = raw bytes per line
+        mov  bx, bt_buf
+        call shift_raw                  ; mask
+        mov  al, dl
+        xor  ah, ah
+        add  si, ax
+        mov  bx, bt_buf2
+        call shift_raw                  ; ink
+        add  si, ax
+        xor  bx, bx
+.p:     mov  al, [bt_buf + bx]
+        not  al                         ; keep = NOT mask
+        mov  ah, [bt_buf2 + bx]
+        stosw
+        inc  bx
+        cmp  bl, [bp + 6]
+        jb   .p
+        dec  byte [bt_lines]
+        jnz  .line
+        add  cl, 2
+        cmp  cl, 2 * SPR_SHIFTS
+        jb   .shf
+        add  bp, 8
+        dec  byte [bt_k]
+        jnz  .spr
+        ret
+
+; SI = DL raw bytes, CL = shift -> BX = DL + 1 bytes shifted right.
+; Preserves all registers.
+shift_raw:
+        push ax
+        push cx
+        push si
+        push di
+        mov  di, bx
+        mov  ch, dl
+.c:     lodsb
+        mov  [di], al
+        inc  di
+        dec  ch
+        jnz  .c
+        mov  byte [di], 0
+.s:     test cl, cl
+        jz   .d
+        mov  si, bx
+        mov  ch, dl
+        inc  ch
+        clc
+.r:     rcr  byte [si], 1               ; (INC / DEC keep the carry)
+        inc  si
+        dec  ch
+        jnz  .r
+        dec  cl
+        jmp  .s
+.d:     pop  di
+        pop  si
+        pop  cx
+        pop  ax
+        ret
+
+; =============================================================================
+;  Minimap (HUD rows 12-20): drawn once, then only the markers change
+; =============================================================================
+draw_minimap:
+        mov  ax, VRAM_SEG
+        mov  es, ax
+        mov  si, minimap
+        mov  bx, (MM_Y - 2) * 2         ; row_lut index of the top frame line
+        mov  cx, MM_H + 4               ; frame, gap, map lines, gap, frame
+.l:     mov  di, [row_lut + bx]
+        add  di, MM_XB - 1
+        cmp  cx, MM_H + 4
+        je   .edge
+        cmp  cx, 1
+        je   .edge
+        mov  al, 0Ch                    ; left side (2 px, 2 px gap)
+        stosb
+        push cx
+        cmp  cx, MM_H + 3
+        je   .gap
+        cmp  cx, 2
+        je   .gap
+        mov  cx, MM_WB / 2
+        rep  movsw
+        jmp  .rs
+.gap:   xor  ax, ax
+        mov  cx, MM_WB / 2
+        rep  stosw
+.rs:    pop  cx
+        mov  al, 30h                    ; right side
+        stosb
+        jmp  .n
+.edge:  mov  al, 0Fh
+        stosb
+        mov  al, 0FFh
+        push cx
+        mov  cx, MM_WB
+        rep  stosb
+        pop  cx
+        mov  al, 0F0h
+        stosb
+.n:     add  bx, 2
+        loop .l
+        ret
+
+; SI = marker shape (db lines, dw masks, bit 15 = left), BX = x, DX = line
+; inside the map -> XORed into VRAM (ES)
+mm_xor:
+        mov  cl, bl
+        and  cl, 7
+        shr  bx, 1
+        shr  bx, 1
+        shr  bx, 1
+        add  bx, MM_XB
+        add  dx, MM_Y
+        shl  dx, 1
+        mov  bp, dx                     ; BP -> row_lut entry ([bp] = SS = DS)
+        lodsb
+        mov  ch, al
+.l:     lodsw
+        shr  ax, cl
+        mov  di, [row_lut + bp]
+        add  di, bx
+        xor  [es:di], ah
+        xor  [es:di + 1], al
+        add  bp, 2
+        dec  ch
+        jnz  .l
+        ret
+
+; SI = marker record (db drawn, dw x, line, shape), AL = shown, CX = x,
+; DX = line: XOR off at the old place / on at the new one, only on change
+mk_update:
+        mov  ah, [si]
+        test al, al
+        jz   .hide
+        test ah, ah
+        jz   .draw
+        cmp  cx, [si + 2]
+        jne  .move
+        cmp  dx, [si + 4]
+        je   .r
+.move:  call mk_xor_rec
+.draw:  mov  [si + 2], cx
+        mov  [si + 4], dx
+        mov  byte [si], 1
+        jmp  mk_xor_rec
+.hide:  test ah, ah
+        jz   .r
+        mov  byte [si], 0
+        jmp  mk_xor_rec
+.r:     ret
+
+mk_xor_rec:
+        push si
+        push cx
+        push dx
+        mov  bx, [si + 2]
+        mov  dx, [si + 4]
+        mov  si, [si + 6]
+        call mm_xor
+        pop  dx
+        pop  cx
+        pop  si
+        ret
+
+; AX = world x, DX = world y, BL = marker width, BH = lines -> CX = x,
+; DX = line of its top-left corner in the map (centred, kept inside)
+mk_pos:
+        mov  cl, 6                      ; 128 px / 64 lines per map pixel / line
+        shr  ax, cl
+        shr  dx, cl
+        mov  cl, bl
+        shr  cl, 1
+        xor  ch, ch
+        sub  ax, cx
+        jns  .x1
+        xor  ax, ax
+.x1:    mov  cx, MM_W
+        sub  cl, bl
+        cmp  ax, cx
+        jbe  .x2
+        mov  ax, cx
+.x2:    mov  cx, ax
+        mov  al, bh
+        shr  al, 1
+        xor  ah, ah
+        sub  dx, ax
+        jns  .y1
+        xor  dx, dx
+.y1:    mov  al, MM_H
+        sub  al, bh
+        cmp  dx, ax
+        jbe  .y2
+        mov  dx, ax
+.y2:    ret
+
+; Destination (hollow box, while a passenger is aboard) and taxi (blinking
+; block, 3.75 Hz) on the minimap. ES = VRAM.
+update_markers:
+        mov  ax, [tgt_x]
+        mov  dx, [tgt_y]
+        mov  bx, 0508h
+        call mk_pos
+        xor  al, al
+        cmp  byte [g_state], ST_IN_TAXI
+        jne  .d
+        inc  al
+.d:     mov  si, mk_dest
+        call mk_update
+        mov  ax, [pos_x]
+        mov  dx, [pos_y]
+        mov  bx, 0304h
+        call mk_pos
+        mov  al, [g_blink]
+        mov  si, mk_taxi
+        jmp  mk_update
+
+; =============================================================================
 ;  Data
 ; =============================================================================
         ALIGN 2
@@ -3130,13 +4839,13 @@ pit_accum       dw 0
 kb_e0           db 0
 kb_skip         db 0
 
-fld_account:    FIELD 2, HUD_VAL, 5, 0
-fld_fare:       FIELD 3, HUD_VAL, 5, 0
-fld_bonus:      FIELD 4, HUD_VAL, 5, 0
-fld_time:       FIELD 5, HUD_VAL, 5, 0
-fld_rides:      FIELD 6, HUD_VAL, 5, 0
-fld_fps:        FIELD 13, HUD_VAL, 3, 0
-fld_blit:       FIELD 14, HUD_VAL, 4, 1
+fld_account:    FIELD 1, HUD_VAL, 5, 0
+fld_fare:       FIELD 2, HUD_VAL, 5, 0
+fld_bonus:      FIELD 3, HUD_VAL, 5, 0
+fld_time:       FIELD 4, HUD_VAL, 5, 0
+fld_rides:      FIELD 5, HUD_VAL, 5, 0
+fld_fps:        FIELD 21, HUD_COL + 3, 3, 0
+fld_blit:       FIELD 21, HUD_COL + 11, 4, 1
 
 ; Position offsets (x, y) tried when a rotation would touch a wall
 nudges          db 0, 0,  0, -1,  0, 1,  -2, 0,  2, 0,  0, -2,  0, 2
@@ -3161,34 +4870,48 @@ str_hit1        db 'AUA! PREIS -$', 0           ; + fare cut (light crash)
 str_hit2        db 'CRASH! -$', 0               ; + fare cut (heavy crash)
 str_hit2b       db ' BONUS/2', 0
 
+; Traffic
+dirbit          db 2, 4, 8, 1           ; direction E, S, W, N -> attribute bit
+car_vh          dw 0400h, 0340h, 0480h  ; speed per type, 8.8 px per AI step
+car_vv          dw 0400h * ASPECT_Y / 256, 0340h * ASPECT_Y / 256, 0480h * ASPECT_Y / 256
+debris_v        db 2, -1,  -2, -1,  2, 1,  -2, 1        ; (vx, vy) per AI step
+; Minimap markers: db drawn, pad, dw x, line, shape; shapes: db lines, dw
+; masks (bit 15 = left pixel)
+mk_taxi         db 0, 0
+                dw 0, 0, mk_shape_taxi
+mk_dest         db 0, 0
+                dw 0, 0, mk_shape_dest
+mk_shape_taxi   db 3
+                dw 0F000h, 0F000h, 0F000h
+mk_shape_dest   db 5
+                dw 0FF00h, 0C300h, 0C300h, 0C300h, 0FF00h
+
 ; Patience bar frame line (pixels 532..639)
 bar_edge        db 0Fh
                 times PAT_WB - 1 db 0FFh
 
 msg_mem_error   db 'TAXI: Nicht genug Speicher.', 13, 10, '$'
-str_cap         db '15   ', 0
-str_off         db 'aus  ', 0
-str_on          db 'an   ', 0
+str_cap         db '15 ', 0
+str_off         db 'aus', 0
+str_on          db 'an ', 0
 
+; Right panel: rows 0-11 game, 12-20 minimap (drawn by draw_minimap),
+; 21-22 measurement and modes; rows 23-24 below the viewport: keys, hints
 static_text:
         db 0,  HUD_COL, 'TAXI RACER', 0
-        db 2,  HUD_COL, 'Konto  $', 0
-        db 3,  HUD_COL, 'Preis  $', 0
-        db 4,  HUD_COL, 'Bonus  $', 0
-        db 5,  HUD_COL, 'Zeit   s', 0
-        db 6,  HUD_COL, 'Fahrten', 0
-        db 12, HUD_COL, 'Geduld', 0
-        db 13, HUD_COL, 'FPS', 0
-        db 14, HUD_COL, 'Blit ms', 0
-        db 15, HUD_COL, 'FPS-Limit', 0
-        db 16, HUD_COL, 'Invers', 0
-        db 18, HUD_COL, 'Pfeile  Fahren', 0
-        db 19, HUD_COL, 'Strg/Leer Drift', 0
-        db 20, HUD_COL, 'I Invers', 0
-        db 21, HUD_COL, 'F FPS-Limit', 0
-        db 22, HUD_COL, 'ESC     Ende', 0
-        db 23, 2,  'Winkenden Fahrgast abholen: daneben anhalten.', 0
-        db 24, 2,  'Am Ziel im blinkenden Rahmen anhalten. Crashs kosten Geld + Geduld.', 0
+        db 1,  HUD_COL, 'Konto  $', 0
+        db 2,  HUD_COL, 'Preis  $', 0
+        db 3,  HUD_COL, 'Bonus  $', 0
+        db 4,  HUD_COL, 'Zeit   s', 0
+        db 5,  HUD_COL, 'Fahrten', 0
+        db 11, HUD_COL, 'Geduld', 0
+        db 21, HUD_COL, 'FPS', 0
+        db 21, HUD_COL + 7, 'Blit', 0
+        db 21, HUD_COL + 17, 'ms', 0
+        db 22, HUD_COL, 'Limit', 0
+        db 22, HUD_COL + 10, 'Inv', 0
+        db 23, 2,  'Pfeile Fahren  Strg/Leer Drift  I Invers  F FPS-Limit  ESC Ende', 0
+        db 24, 2,  'Gast winkt: daneben anhalten. Ziel: im Rahmen halten. Crashs kosten.', 0
         db 0FFh
 
 %include "city.inc"
@@ -3329,6 +5052,107 @@ patience        resb 1                  ; 0..PAT_MAX (0 = nobody aboard)
 pat_shown       resb 1                  ; value on screen (FFh = draw frame)
 tip_shift       resb 1                  ; tip = seconds left >> tip_shift
 bail_dir        resb 1                  ; running direction: 0 E, 1 S, 2 W, 3 N
+; Traffic (SoA pools)
+ai_off          resb 1                  ; debug switch (tests): != 0 = cars and
+                                        ;   pedestrians removed, none spawned
+ai_phase        resb 1                  ; AI step on every second physics step
+ai_spawn        resb 1                  ; an AI step ran: spawn allowed
+hit_car         resb 1                  ; col_test: car in the way + 1 (0 = none)
+ct_a            resb 1                  ; col_test: sprite angle
+d_bits          resb 1                  ; car_decide: lane bits of the tile,
+d_bit           resb 1                  ;   bit of the direction tried,
+d_why           resb 1                  ;   why a legal one was blocked (1 car, 2 taxi)
+d_try           resb 1                  ;   direction tried,
+d_rev           resb 1                  ;   straight back
+m_frac          resb 1                  ; car_step: tentative fraction and step
+m_inc           resb 1
+bt_k            resb 1
+bt_buf2         resb SPR_BYTES
+b_col0          resb 1                  ; ring column / line of the viewport
+b_line0         resb 1
+b_skx           resb 1                  ; bob_draw: bytes / lines clipped off
+b_sky           resb 1
+b_vbx           resb 1                  ; ... clipped rectangle (keep the order)
+b_vy            resb 1
+b_vw            resb 1
+b_vh            resb 1
+car_on          resb NCAR               ; cars: 1 = active
+car_type        resb NCAR               ; 0 sedan, 1 van, 2 compact
+car_dir         resb NCAR               ; 0 E, 1 S, 2 W, 3 N
+car_left        resb NCAR               ; px / lines to the next tile centre
+car_frac        resb NCAR               ; sub-pixel position along the axis
+car_stun        resb NCAR               ; steps standing after a hit
+car_wait        resb NCAR               ; steps blocked
+ped_on          resb NPED               ; pedestrians
+ped_dir         resb NPED
+ped_left        resb NPED
+ped_frac        resb NPED
+ped_anim        resb NPED               ; leg phase
+ped_flee        resb NPED               ; steps running from the taxi
+part_life       resb NPART              ; particles: AI steps left (0 = off)
+part_kind       resb NPART              ; PART_DUST / PART_DEBRIS
+part_vx         resb NPART              ; velocity, px / lines per AI step
+part_vy         resb NPART
+        ALIGNB 2
+ct_sy           resw 1                  ; col_test: sprite y
+q_x0            resw 1                  ; taxi box being tested (keep the order)
+q_x1            resw 1
+q_y0            resw 1
+q_y1            resw 1
+tb_x0           resw 1                  ; taxi box at this AI step (keep the order)
+tb_x1           resw 1
+tb_y0           resw 1
+tb_y1           resw 1
+n_x0            resw 1                  ; tentative car box
+n_x1            resw 1
+n_y0            resw 1
+n_y1            resw 1
+v_x0            resw 1                  ; anchors of sprites that may be visible
+v_x1            resw 1
+v_y0            resw 1
+v_y1            resw 1
+k_x0            resw 1                  ; area kept around the viewport
+k_x1            resw 1
+k_y0            resw 1
+k_y1            resw 1
+d_next          resw 1                  ; tile in the direction tried
+p_cur           resw 1                  ; pedestrian's tile
+part_next       resw 1                  ; last particle slot used
+car_spawns      resw 1                  ; statistics (tests)
+ped_spawns      resw 1
+car_giveups     resw 1                  ; cars removed after waiting too long
+b_vb0           resw 1                  ; viewport's left byte column (world)
+b_src           resw 1                  ; bob_draw: source, skip per line,
+b_sadd          resw 1
+b_lo            resw 1                  ;   cache offset of the line,
+b_colw          resw 1                  ;   ring column,
+b_n1            resw 1                  ;   bytes before / after the ring edge
+b_n2            resw 1
+car_x           resw NCAR               ; anchor = centre, world px / lines
+car_y           resw NCAR
+car_t           resw NCAR               ; tile (ty << 8 | tx)
+car_n           resw NCAR               ; claimed next tile (= car_t if none)
+car_bx0         resw NCAR               ; collision box, world px / lines
+car_bx1         resw NCAR
+car_by0         resw NCAR
+car_by1         resw NCAR
+ped_x           resw NPED
+ped_y           resw NPED
+part_x          resw NPART
+part_y          resw NPART
+bob_bx          resw NBOB               ; sprite slots: left byte column (world),
+bob_y           resw NBOB               ;   top line, save stack position,
+bob_sav         resw NBOB
+bob_wb          resb NBOB               ;   width in bytes, lines
+bob_h           resb NBOB
+bob_vis         resb NBOB               ; this frame (keep the order: copied
+bob_img         resw NBOB               ;   to bobp_* in one go): drawn,
+bob_rect        resb 4 * NBOB           ;   image (0 = none), viewport rectangle
+bobp_vis        resb NBOB               ; ... previous frame
+bobp_img        resw NBOB
+bobp_rect       resb 4 * NBOB
+cache_row       resw CACHE_LINES        ; line -> cache offset
+bob_save        resb BOB_SAVE_BYTES     ; background under the sprite slots
         ALIGNB 2
 ; Overlay working set: ov_load copies a slot here, ov_store copies it back
 ov_ptr          resw 1                  ; overlay image (0 = none)
@@ -3358,7 +5182,6 @@ ov_savew        resb PAX_WB * PAX_H * OV_WAIT
 ov_savefx       resb SPK_WB * SPK_H     ; sparks (slot OV_FX)
 spot_busy       resb NUM_PICKUP         ; 1 = a passenger waits at this spot
         ALIGNB 2
-taxi_gfx        resb SPR_ANGLES * SPR_SHIFTS * SPR_FRAME        ; 12 KB
 stack_bottom:
                 resb STACK_SIZE
 stack_top:
