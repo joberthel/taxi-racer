@@ -55,12 +55,6 @@ With `dos622_client.vhd` and `dos622_boot.img` in `vendor/dos622/` (proprietary,
 
 `python3 tools/emutest.py` runs the real binary in an emulator (about 20 s) and must pass before every commit. See [docs/TESTING.md](docs/TESTING.md).
 
-## Release
-
-GitHub Actions builds and tests every pull request (`ci.yml`) and every push to `main` (`release.yml`). On `main`, [release-please](https://github.com/googleapis/release-please) then keeps a release pull request with changelog and version up to date, derived from the Conventional Commits. Merging it creates the tag and the GitHub release with `TAXI.COM`, `taxi360.img` and `SHA256SUMS`. The boot floppy contains DOS and is never published.
-
-Required once on GitHub: Settings → Actions → General → "Allow GitHub Actions to create and approve pull requests". The release pull request does not start CI by itself (it is opened with the workflow token); run CI on its branch by hand. `main` is built and tested again before a release is created.
-
 ## Documentation
 
 - [docs/DESIGN.md](docs/DESIGN.md): game rules, traffic, sound, renderer, physics, data packing
