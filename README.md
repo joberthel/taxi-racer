@@ -57,6 +57,7 @@ DOS boots and starts the game automatically.
 | Ctrl / Space | Handbrake: less lateral grip, the taxi drifts |
 | H | Horn |
 | M | Sound on / off (mute; silences the speaker at once) |
+| 1–9 (title screen) | Sound test: plays jingle, horn, boarding, countdown beep, payout, light crash, heavy crash, bail-out, shift-end fanfare |
 | P | Pause / resume (simulation and timers frozen, silent) |
 | I | Invert LCD polarity of the viewport (contrast test) |
 | F | Toggle the 15 FPS frame limiter (to measure headroom) |

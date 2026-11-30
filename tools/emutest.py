@@ -2248,10 +2248,23 @@ def shift_scenario(code, sym, data, shots):
     if lines[0].rstrip() != "  1. ANNA      $  400       8" or m.dos_log[:1] != [(0x3D, hi, "not found")]:
         fails.append(f"title: default list / file name ({lines[0]!r}, {m.dos_log[:1]})")
     if screen_text(m, data, s["PANEL_ROW"], 55, 11) != "BESTENLISTE" or \
-            not hud_text(m, data, 23, 2, "ENTER/LEERTASTE: SCHICHT STARTEN"):
+            not hud_text(m, data, 23, 2, "ENTER/LEERTASTE: START   1-9: SOUNDTEST"):
         fails.append("title: heading / keys not shown")
     if shots:
         screenshot(m, os.path.join(shots, "title.png"))
+    # sound test on the title: keys 1-9 play each sound
+    heard = []
+    for k, name in enumerate(SOUNDS + ("snd_end",)):
+        t0 = m.now()
+        m.tap("k" + "123456789"[k])
+        m.ticks(60)
+        first = s[name] + 2                  # first note's divisor
+        want = int.from_bytes(m.mu.mem_read(PSP * 16 + first, 2), "little")
+        heard.append(want in m.speaker(t0))
+        m.ticks(400)                         # let it end
+    print(f"  title sound test keys 1-9: {heard}")
+    if not all(heard):
+        fails.append(f"title sound test: {heard}")
     # shift clock
     start_shift(m)
     m.ticks(12)

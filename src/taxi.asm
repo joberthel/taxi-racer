@@ -5507,6 +5507,7 @@ title_screen:
         call clear_keys
         mov  byte [modes_dirty], 1
 .l:     call title_modes
+        call sound_test
         call wait_tick
         mov  al, [key_hit + SC_ENTER]
         or   al, [key_hit + SC_SPACE]
@@ -5517,6 +5518,26 @@ title_screen:
         ret
 .go:    clc
         ret
+
+; Sound test on the title screen: keys 1-9 play each sound once (for
+; checking the piezo on the device without driving).
+sound_test:
+        mov  bx, 9
+.k:     xor  al, al
+        xchg al, [key_hit + 1 + bx]     ; scancodes 02h..0Ah = keys 1..9
+        test al, al
+        jz   .n
+        push bx
+        shl  bx, 1
+        mov  si, [snd_test_tab + bx - 2]
+        call snd_play
+        pop  bx
+.n:     dec  bx
+        jnz  .k
+        ret
+
+snd_test_tab    dw snd_jingle, snd_horn, snd_board, snd_warn, snd_pay
+                dw snd_thud, snd_crash, snd_bail, snd_end
 
 title_modes:
         mov  bl, [inv_mode]
@@ -6222,7 +6243,7 @@ static_text:
         db 0
 %endmacro
 txt_title:
-        db 23, 2, 'ENTER/LEERTASTE: SCHICHT STARTEN       ESC: ZUR]CK ZU DOS', 0
+        db 23, 2, 'ENTER/LEERTASTE: START   1-9: SOUNDTEST   ESC: ZUR]CK ZU DOS', 0
         db 24, 2, 'I: INVERS', 0
         db 24, 16, 'M: TON', 0
         db 24, 36, 'PFEILE: FAHREN   STRG: DRIFT   P: PAUSE', 0
