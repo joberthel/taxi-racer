@@ -148,7 +148,9 @@ SPAWN_MIN       equ 450                 ; new one this far from the taxi (off sc
 OV_WAIT         equ 7                   ; slots 1..7: waiting passengers
 OV_FX           equ 8                   ; slot 8: sparks (drawn above the taxi)
 OV_SLOTS        equ 9                   ; slot 0: target / passenger getting in or out
-DEST_MIN        equ 1500                ; destination: at least this far away
+DEST_MIN        equ 500                 ; destination: at least this far away
+TRIP_SHORT      equ 1800                ; shorter / at least this long: announced as
+TRIP_LONG       equ 4500                ;   a short / long trip
 FARE_BASE       equ 3                   ; fare = 3 + d / 128 dollars
 TIME_BASE       equ 10                  ; time = 10 + d * 3 / 256 seconds
 BLINK_BIT       equ 16                  ; tick bit: toggle every 16 ticks = 3.75 Hz
@@ -267,6 +269,7 @@ L_SIZE          equ 8
 ; Scancodes (set 1)
 SC_ESC          equ 01h
 SC_I            equ 17h
+SC_R            equ 13h
 SC_P            equ 19h
 SC_F            equ 21h
 SC_H            equ 23h
@@ -1060,6 +1063,7 @@ pause_changed:
         mov  ax, [tick_lo]
         mov  [sim_tick], ax
         mov  [g_last], ax
+        mov  byte [key_hit + SC_R], 0   ; (pressed while paused: ignored)
         ret
 
 ; =============================================================================
@@ -3002,22 +3006,50 @@ near_xy:
         cmp  ax, NEAR_PX + 1
         ret
 
-; Passenger in: a random destination >= DEST_MIN away, fare and time.
+; Passenger in: draw a trip length (short ones are more frequent), take the
+; destination (>= DEST_MIN away) whose distance comes closest to it; fare
+; and time follow the real distance.
 pick_dest:
-        mov  cx, 32
-.t:     push cx
-        call lfsr_next
-        and  ax, NUM_DEST - 1
+        call lfsr_next                  ; bits 0-4 first place, 5-7 length class,
+        mov  dx, ax                     ;   8-15 spread within it (0..1020)
+        mov  bl, dh
+        xor  bh, bh
+        shl  bx, 1
+        shl  bx, 1
+        mov  si, ax
+        mov  cl, 4
+        shr  si, cl
+        and  si, 14
+        add  bx, [trip_len + si]
+        mov  [trip_want], bx
         mov  bx, ax
+        and  bx, NUM_DEST - 1
         shl  bx, 1
         shl  bx, 1
+        mov  bp, 0FFFFh                 ; BP = smallest deviation, SI = its place,
+        mov  si, bx                     ;   DI = its distance
+        mov  di, DEST_MIN
+        mov  cx, NUM_DEST
+.t:     push cx
         mov  ax, [dest_pos + bx]
         mov  dx, [dest_pos + bx + 2]
         call dist_taxi
         pop  cx
         cmp  ax, DEST_MIN
-        jae  .ok
+        jb   .n
+        mov  dx, ax
+        sub  ax, [trip_want]
+        call abs_ax
+        cmp  ax, bp
+        jae  .n
+        mov  bp, ax
+        mov  si, bx
+        mov  di, dx
+.n:     add  bx, 4
+        and  bx, NUM_DEST * 4 - 1
         loop .t
+        mov  bx, si
+        mov  ax, di
 .ok:    push ax
         mov  ax, [dest_pos + bx]
         mov  [tgt_x], ax
@@ -3047,6 +3079,12 @@ pick_dest:
         add  ax, TIME_BASE
         mov  [time_left], ax
         mov  word [sec_acc], 0
+        mov  si, msg_short
+        cmp  di, TRIP_SHORT
+        jb   set_msg
+        mov  si, msg_long
+        cmp  di, TRIP_LONG
+        jae  set_msg
         mov  si, msg_drive
         ; fall through
 ; SI = message (TEXT_LEN characters)
@@ -3301,6 +3339,15 @@ game_update:
         jmp  .sc
 .sc2:   mov  [shift_acc], ax
         call crash_fx
+        xor  al, al                     ; R: throw the passenger out (a press in
+        xchg al, [key_hit + SC_R]       ;   another state is dropped)
+        test al, al
+        jz   .nokick
+        cmp  byte [g_state], ST_IN_TAXI
+        jne  .nokick
+        mov  si, msg_kick
+        jmp  bail_out
+.nokick:
         mov  al, [g_state]
         cmp  al, ST_WAVING
         je   .waving
@@ -6241,6 +6288,11 @@ str_none:       TEXT '-'
 msg_wave:       TEXT 'WER WINKT DA?'
 msg_board:      TEXT 'GAST STEIGT EIN...'
 msg_drive:      TEXT 'BITTE ZUM ZIEL!'
+msg_short:      TEXT 'KURZE FAHRT!'
+msg_long:       TEXT 'LANGE FAHRT!'
+msg_kick:       TEXT 'RAUS HIER! KEIN GELD'
+        ALIGN 2
+trip_len        dw 500, 500, 1000, 1500, 2500, 3500, 5000, 7000 ; trip length classes
 msg_paid:       TEXT 'DANKE! BEZAHLT.'
 msg_angry:      TEXT "MIR REICHT'S! $0"
 msg_late:       TEXT 'ZU SP[T! $0, TSCH]SS'
@@ -6395,7 +6447,7 @@ static_text:
         db 22, HUD_COL, 'Limit', 0
         db 22, HUD_COL + 10, 'Inv', 0
         db 23, 2,  'Pfeile Fahren  Strg Drift  H Hupe  M Ton  P Pause  I Invers  F Limit  ESC Ende', 0
-        db 24, 2,  'Gast winkt: daneben anhalten. Ziel: im Rahmen halten. Crashs kosten.', 0
+        db 24, 2,  'Gast winkt: daneben anhalten. Ziel: im Rahmen halten. R wirft Gast raus.', 0
         db 0FFh
 
 ; --- Title, evaluation and name entry texts (game font, upper case only;
@@ -6643,6 +6695,7 @@ msg_dirty       resb 1
 msg_saved       resw 1                  ; status line under "PAUSE"
 paused          resb 1                  ; P: simulation frozen
         ALIGNB 2
+trip_want       resw 1                  ; trip length drawn by pick_dest
 g_slot          resw 1                  ; spot of the passenger getting in
 vis_n           resw 1
 vis_list        resw OV_WAIT            ; waiting passengers inside the viewport

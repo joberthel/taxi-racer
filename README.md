@@ -56,6 +56,7 @@ DOS boots and starts the game automatically.
 | Left / Right | Steer (turn rate grows with speed, inverted while reversing) |
 | Ctrl / Space | Handbrake: less lateral grip, the taxi drifts |
 | H | Horn |
+| R | Throw the passenger out (while driving or standing; no pay, counts as a bail-out) |
 | M | Sound on / off (mute; silences the speaker at once) |
 | 1–9 (title screen) | Sound test: plays jingle, horn, boarding, countdown beep, payout, light crash, heavy crash, bail-out, shift-end fanfare |
 | P | Pause / resume (simulation and timers frozen, silent) |
@@ -68,7 +69,7 @@ Camera: the background stays still and jumps ahead of the taxi when it nears the
 
 ## Game loop
 
-About 480 passengers wait on sidewalks all over the city and blink (3.75 Hz), so roughly every other screen shows one or more; there is no arrow to them, you spot them while driving. They stand on 1024 pickup spots (no two on neighbouring tiles); when one gets in, a new one appears somewhere out of sight. Stop next to one (within 24 px / lines, nearly standing) and they get in. Then a destination is picked from 32 named places (the landmarks plus addresses spread over the city): the HUD shows its name, an arrow pointing at it in 16 directions, the fare and a countdown, and a 64×32 frame blinks around the drop-off point. Stop inside the frame to get paid: fare plus a tip of $1 per second left.
+About 480 passengers wait on sidewalks all over the city and blink (3.75 Hz), so roughly every other screen shows one or more; there is no arrow to them, you spot them while driving. They stand on 1024 pickup spots (no two on neighbouring tiles); when one gets in, a new one appears somewhere out of sight. Stop next to one (within 24 px / lines, nearly standing) and they get in. Then a trip length is drawn (about 500 to 8000 units, short trips more often) and the destination closest to that length is picked from 32 named places (the landmarks plus addresses spread over the city): the HUD shows its name, an arrow pointing at it in 16 directions, the fare and a countdown, and a 64×32 frame blinks around the drop-off point. Stop inside the frame to get paid: fare plus a tip of $1 per second left.
 
 - Fare and time come from the octant distance `max + 3·min/8` (vertical distances scaled by 2.5 for the pixel aspect): fare = $3 + d/128, time = 10 s + 3·d/256.
 

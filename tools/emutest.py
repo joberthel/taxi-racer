@@ -73,7 +73,7 @@ MEM_TOP = 0x4000        # first segment beyond the memory (256 KB machine)
 TICK_INSNS = 3000       # instructions per 120 Hz tick
 PROG_PATH = "A:\\GAMES\\TAXI.COM"
 
-SC = dict(esc=0x01, i=0x17, p=0x19, s=0x1F, f=0x21, h=0x23, m=0x32, ctrl=0x1D, space=0x39,
+SC = dict(esc=0x01, r=0x13, i=0x17, p=0x19, s=0x1F, f=0x21, h=0x23, m=0x32, ctrl=0x1D, space=0x39,
           up=0x48, left=0x4B, right=0x4D, down=0x50, enter=0x1C, bksp=0x0E)
 # letters / digits by scancode, German keyboard layout (Z and Y swapped)
 for _row, _sc in (("1234567890", 0x02), ("QWERTZUIOP", 0x10), ("ASDFGHJKL", 0x1E),
@@ -1037,8 +1037,8 @@ def pause_check(m, c, data, fails, label, drive):
     paused ticks) and restores the status line."""
     if drive:
         m.press("up")                    # held through the pause
-    m.tap("h")                           # horn plays
-    m.ticks(10)
+    m.tap("h")                           # horn plays (one key event per tick, then
+    m.ticks(15)                          # up to a frame until it is read)
     if not m.speaker(m.now())[-1]:
         fails.append(f"{label}: horn not playing before the pause")
     msg = m.r16("msg_ptr")
@@ -1253,7 +1253,7 @@ def rides(m, c, data, fails, shots, name, n=5):
         if k == 0:
             check_arrows()
             pause_check(m, c, data, fails, "pause in a ride", False)
-        if (dx, dy) == (px, py) or abs(dx - px) + abs(dy - py) * 2.5 < 1000:
+        if (dx, dy) == (px, py) or abs(dx - px) + abs(dy - py) * 2.5 < s["DEST_MIN"] - 60:
             fails.append(f"ride {k}: destination too close")
         if shots and k == 0:
             m.ticks(16)
@@ -1466,6 +1466,60 @@ def rides(m, c, data, fails, shots, name, n=5):
                 or not 112 <= bail - beeps[-1] <= 128:
             fails.append(f"countdown: beeps {beeps}, bail-out sound at {bail}")
         status("bail-outs done")
+
+        # R throws the passenger out: unpaid, only while one is aboard (not
+        # latched while searching / paused); the trip lengths vary, fare and
+        # time follow the distance
+        dists = []
+        for k in range(32):
+            if k == 0:
+                m.tap("r")               # (nobody aboard)
+                m.ticks(16)
+                if m.r8("g_state") != st["ST_WAVING"]:
+                    fails.append("R without a passenger does something")
+            if not board(k):
+                fails.append(f"kick-out {k}: no boarding (state {m.r8('g_state')})")
+                return
+            f, n = m.r16("fare"), m.r16("bailouts")
+            # (distance from the taxi, which has not moved since boarding)
+            a = abs(m.r16("tgt_x") - m.r16("pos_x"))
+            b = abs(m.r16("tgt_y") - m.r16("pos_y"))
+            b = 2 * b + b // 2
+            d = max(a, b) + 3 * min(a, b) // 8
+            dists.append(d)
+            want = "KURZE FAHRT!" if d < s["TRIP_SHORT"] else \
+                "LANGE FAHRT!" if d >= s["TRIP_LONG"] else "BITTE ZUM ZIEL!"
+            m.ticks(8)
+            if d < s["DEST_MIN"] or f != 3 + (d >> 7) or not msg_ok(want):
+                fails.append(f"trip {k}: distance {d}, fare {f}, message {want!r} expected")
+            if k == 0:
+                m.tap("p")
+                m.ticks(16)
+                m.tap("r")
+                m.ticks(16)
+                m.tap("p")
+                m.ticks(24)
+                if m.r8("g_state") != st["ST_IN_TAXI"]:
+                    fails.append("R while paused threw the passenger out")
+            t_snd = m.now()
+            m.tap("r")
+            m.ticks(16)
+            if m.r8("g_state") != st["ST_BAIL_OUT"] or m.r16("fare") or m.r16("bonus") \
+                    or m.r16("account") != acc or m.r16("rides") != rides0 \
+                    or m.r16("bailouts") != n + 1 or not msg_ok("RAUS HIER! KEIN GELD"):
+                fails.append(f"kick-out {k}: not unpaid (state {m.r8('g_state')})")
+            if k == 0:
+                runs_off("kick-out")
+                if not heard(m, t_snd, "snd_bail"):
+                    fails.append("kick-out: no sound")
+            else:
+                m.ticks(200)
+        print(f"  trip lengths: {sorted(dists)}")
+        if not any(d < s["TRIP_SHORT"] for d in dists) or \
+                not any(d >= s["TRIP_LONG"] for d in dists) or \
+                not any(s["TRIP_SHORT"] <= d < s["TRIP_LONG"] for d in dists):
+            fails.append(f"trip lengths do not vary: {sorted(dists)}")
+        status("kick-outs done")
 
         # ram an AI car with a passenger aboard: the taxi bounces like off
         # a wall (light crash penalty), the car stands for a while
