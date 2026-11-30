@@ -53,7 +53,7 @@ DOS boots and starts the game automatically.
 | ESC | Shift: end early (to the evaluation); title: quit to DOS |
 | Up (numpad 7/9 = up + steer) | Accelerate |
 | Down (numpad 1/3 = down + steer) | Brake, then reverse |
-| Left / Right | Steer (turn rate grows with speed, inverted while reversing) |
+| Left / Right | Steer (turn rate grows with speed and while the key is held, inverted while reversing) |
 | Ctrl / Space | Handbrake: less lateral grip, the taxi drifts |
 | H | Horn |
 | R | Throw the passenger out (while driving or standing; no pay, counts as a bail-out) |
@@ -84,8 +84,8 @@ Every passenger gets in with 100 patience. Each physics step sums the velocity c
 
 | Impact (8.8 px/step) | Head-on speed | Penalty |
 | --- | --- | --- |
-| ≥ 300h (light) | ≥ 2 px/step (29 % top speed) | fare −(fare/8 + fare/16) ≈ −19 % (at least $1), patience −20, status "AUA! PREIS -$n" |
-| ≥ 800h (heavy) | ≥ 5.3 px/step (76 % top speed) | the same fare cut, tip halved (tip = seconds left >> number of heavy crashes), patience −40, status "CRASH! -$n BONUS/2" |
+| ≥ 300h (light) | ≥ 2 px/step (29 % top speed) | fare −(fare/8 + fare/16) ≈ −19 % (at least $1), patience −12, status "AUA! PREIS -$n" |
+| ≥ 800h (heavy) | ≥ 5.3 px/step (76 % top speed) | the same fare cut, tip halved (tip = seconds left >> number of heavy crashes), patience −25, status "CRASH! -$n BONUS/2" |
 
 - After a penalty there is a 0.5 s cooldown, so one crash (bouncing back and forth, several blocked steps) costs only once.
 - Heavy impacts throw sparks in any state: a 32×12 overlay centred on the impact point (taxi front/rear or side edge) above the taxi for 0.25 s (about 4 frames).
@@ -145,7 +145,7 @@ P freezes the game: physics, traffic, the passenger state machine, countdown and
 
 Right panel (8×8 cells, columns 60–79): title and sound mode ("Ton an / aus", row 0); account, fare, tip (live during a ride, then the last one paid), time left, rides (rows 1–5); destination name (6); the arrow (rows 7–9); status line (10); patience bar (11); the minimap (rows 12–20); FPS and blit time of the last second (21, used for measuring on the device); frame limiter and inverse mode (22). Below the viewport: key help and hints. The status line also shows "PAUSE". Numbers and texts use an own 8×8 font with direct VRAM writes and are redrawn only when changed.
 
-Minimap: a section of 16×16 metatiles (about 4.5 × 6 screens) around the taxi, 8 px × 4 lines per metatile (128×64 px), only the roads, framed. It does not scroll: when the taxi comes within 4 metatiles of the section's border the section jumps and is centred on it (1 KB of VRAM), drawn from a 512-byte bitmap (1 bit per metatile) by `tools/mkcity.py`. Otherwise only two opaque markers with a light rim change (save-under): the taxi (8×7 px, blinking at 3.75 Hz) and, while a passenger is aboard, the destination (16×9 px ringed dot, kept on the border while it is outside the section).
+Minimap: a section of 16×16 metatiles (about 4.5 × 6 screens) around the taxi, 8 px × 4 lines per metatile (128×64 px), only the roads, framed. It does not scroll: when the taxi comes within 4 metatiles of the section's border the section jumps and is centred on it (1 KB of VRAM), drawn from a 512-byte bitmap (1 bit per metatile) by `tools/mkcity.py`. Otherwise only two opaque markers with a light rim change (save-under): the taxi (8×7 px, blinking at 3.75 Hz) and, while a passenger is aboard and it lies inside the section, the destination (16×9 px ringed dot, further away only the arrow points to it).
 
 ## Renderer
 

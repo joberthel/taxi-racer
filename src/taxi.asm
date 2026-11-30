@@ -123,8 +123,9 @@ ACCEL           equ 38h                 ; terminal speed = ACCEL * 32 = 7 px/ste
 REVERSE         equ 20h
 BRAKE           equ 0C0h
 STOP_EPS        equ 18h                 ; coasting below this -> stand still
-TURN_MAX        equ 8                   ; heading units (of 256) per step
-TURN_HB         equ 10                  ; ... with the handbrake
+TURN_MAX        equ 6                   ; heading units (of 256) per step
+TURN_HB         equ 8                   ; ... with the handbrake
+TURN_START      equ 2                   ; first step of a key press, then +1 per step
 ASSIST_MIN      equ 200h                ; lane assist above this forward speed
 SHAKE_MIN       equ 100h                ; impact speed for shake + crash count
 SHAKE_FRAMES    equ 2
@@ -161,13 +162,13 @@ TEXT_LEN        equ 20                  ; HUD text fields (destination, message)
 
 ; Crashes: impact = |dvx| + |dvy| of the bounces in one physics step (8.8;
 ; a head-on bounce at speed v changes it by 1.5 v)
-HIT_LIGHT       equ 300h                ; >= 2 px/step head-on: fare -19 %, patience -20
+HIT_LIGHT       equ 300h                ; >= 2 px/step head-on: fare -19 %, patience -12
 HIT_HEAVY       equ 800h                ; >= 5.3 px/step head-on (76 % top speed):
-                                        ;   also tip halved, patience -40, sparks
+                                        ;   also tip halved, patience -25, sparks
 CRASH_COOL      equ 60                  ; ticks (0.5 s) without a further penalty
 PAT_MAX         equ 100                 ; patience at boarding
-PAT_LIGHT       equ 20
-PAT_HEAVY       equ 40
+PAT_LIGHT       equ 12
+PAT_HEAVY       equ 25
 SPARK_TICKS     equ 30                  ; sparks visible for ~4 frames (0.25 s)
 SPK_DX          equ 20                  ; impact point: taxi edge (px / lines)
 SPK_DY          equ 8
@@ -176,7 +177,7 @@ BAIL_OFF_X      equ 16                  ; start next to the taxi (px / lines)
 BAIL_OFF_Y      equ 10
 
 ; Traffic (SoA pools, one AI step every second physics step = 15 Hz)
-NCAR            equ 10                  ; AI cars
+NCAR            equ 6                   ; AI cars
 NPED            equ 16                  ; pedestrians
 NPART           equ 16                  ; particles (power of 2)
 NBOB            equ NCAR + NPED + NPART ; sprite slots: cars, pedestrians, particles
@@ -1234,9 +1235,13 @@ phys_step:
         call get_heading
         call project
 
-        ; --- steering: turn rate grows with speed, inverted when reversing ---
+        ; --- steering: turn rate grows with speed and key time, inverted when reversing ---
         mov  cl, [in_steer]
-        test cl, cl
+        cmp  cl, [steer_last]
+        je   .same
+        mov  [steer_last], cl           ; pressed, released or other side:
+        mov  byte [steer_rate], TURN_START      ; the lock builds up again
+.same:  test cl, cl
         jz   .assist
         mov  ax, [v_fwd]
         mov  bh, ah                     ; sign of v_fwd
@@ -1249,7 +1254,12 @@ phys_step:
         cmp  byte [in_hbrake], 0
         je   .t1
         mov  dl, TURN_HB
-.t1:    cmp  al, dl
+.t1:    mov  dh, [steer_rate]
+        cmp  dh, dl
+        jae  .full
+        mov  dl, dh
+        inc  byte [steer_rate]
+.full:  cmp  al, dl
         jbe  .t2
         mov  al, dl
 .t2:    test al, al
@@ -3201,8 +3211,8 @@ put_str:
         ret
 
 ; Crash with a passenger aboard: AX = impact (>= HIT_LIGHT).
-; Light: fare - (fare/8 + fare/16) (-19 %, at least $1), patience -20.
-; Heavy: the same fare cut, tip (time bonus) halved, patience -40.
+; Light: fare - (fare/8 + fare/16) (-19 %, at least $1), patience -12.
+; Heavy: the same fare cut, tip (time bonus) halved, patience -25.
 ; Shows the penalty in the status line. -> CF = 1 if the patience is used up.
 penalty:
         mov  word [crash_cool], CRASH_COOL
@@ -3228,7 +3238,7 @@ penalty:
         call put_str
         call put_num
         jmp  .msg
-.heavy: inc  byte [tip_shift]           ; (at most 2: patience runs out first)
+.heavy: inc  byte [tip_shift]           ; (at most 4: patience runs out first)
         mov  bp, PAT_HEAVY
         mov  si, str_hit2               ; "CRASH! -$n BONUS/2"
         call put_str
@@ -5598,7 +5608,7 @@ mk_same:
 
 ; AX = world x, DX = world y, BL = marker width, BH = lines -> CX = x,
 ; DX = line of its top-left corner in the section (centred, kept inside:
-; a point outside the section shows up on its border)
+; markers at the border stay whole)
 mk_pos:
         mov  cl, 4                      ; 16 px / lines per map pixel / line
         shr  ax, cl
@@ -5636,8 +5646,8 @@ mk_pos:
         mov  dx, ax
 .y2:    ret
 
-; Section of the map, destination (ringed dot, while a passenger is aboard)
-; and taxi (blinking block, 3.75 Hz). ES = VRAM.
+; Section of the map, destination (ringed dot, while a passenger is aboard
+; and it lies inside the section) and taxi (blinking block, 3.75 Hz). ES = VRAM.
 update_markers:
         mov  ax, [pos_x]
         call mm_cell
@@ -5664,7 +5674,21 @@ update_markers:
         xor  al, al
         cmp  byte [g_state], ST_IN_TAXI
         jne  .d
-        inc  al
+        mov  bx, ax                     ; only if it is inside the section
+        mov  [mk_nx], cx
+        mov  ax, [tgt_x]
+        call mm_cell
+        sub  ax, [mm_ox]
+        cmp  ax, MM_CELLS
+        jae  .out
+        mov  ax, [tgt_y]
+        call mm_cell_y
+        sub  ax, [mm_oy]
+        cmp  ax, MM_CELLS
+        jae  .out
+        inc  bx
+.out:   mov  ax, bx
+        mov  cx, [mk_nx]
 .d:     mov  [mk_want], al
         mov  [mk_nx], cx
         mov  [mk_ny], dx
@@ -6837,6 +6861,8 @@ g_last          resw 1                  ; tick of the last game update
 g_dt            resw 1                  ; ticks since then
 g_timer         resw 1                  ; state timer (ticks)
 sec_acc         resw 1                  ; ticks towards the next second
+steer_last      resb 1                  ; in_steer of the last step
+steer_rate      resb 1                  ; turn rate limit, grows while held
 mm_ox           resw 1                  ; minimap: first metatile column / row
 mm_oy           resw 1
 mk_nx           resw 1                  ; destination marker: new place, shown

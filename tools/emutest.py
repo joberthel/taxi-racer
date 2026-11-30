@@ -1303,8 +1303,8 @@ def rides(m, c, data, fails, shots, name, n=5):
         return max(1, (f >> 3) + (f >> 4)) if f else 0
 
     def crash_rides():
-        """Light crash (fare -19 %, patience -20), cooldown, heavy crash
-        (also tip halved, patience -40, sparks above the taxi), patience
+        """Light crash (fare -19 %, patience -12), cooldown, heavy crash
+        (also tip halved, patience -25, sparks above the taxi), patience
         bar, bail-out at patience 0 and on timeout (message, $0, passenger
         runs off, back to searching)."""
         st = {k: s[k] for k in ("ST_WAVING", "ST_IN_TAXI", "ST_BAIL_OUT")}
@@ -1338,7 +1338,7 @@ def rides(m, c, data, fails, shots, name, n=5):
         if m.r8("patience") != 100 or not bar_ok(100):
             fails.append(f"boarding: patience {m.r8('patience')} / bar not full")
 
-        # light crash: fare -19 %, patience -20, message
+        # light crash: fare -19 %, patience -12, message
         f0, acc, rides0 = m.r16("fare"), m.r16("account"), m.r16("rides")
         t_snd = m.now()
         crash(0x300)
@@ -1348,21 +1348,21 @@ def rides(m, c, data, fails, shots, name, n=5):
         f1 = m.r16("fare")
         print(f"  light crash: fare {f0} -> {f1}, patience {m.r8('patience')}, "
               f"tip shift {m.r8('tip_shift')}")
-        if f1 != f0 - cut(f0) or m.r8("patience") != 80 or m.r8("tip_shift") != 0:
+        if f1 != f0 - cut(f0) or m.r8("patience") != 88 or m.r8("tip_shift") != 0:
             fails.append(f"light crash: fare {f0} -> {f1}, patience {m.r8('patience')}, "
                          f"tip shift {m.r8('tip_shift')}")
-        if not msg_ok(f"AUA! PREIS -${cut(f0)}") or not bar_ok(80) \
+        if not msg_ok(f"AUA! PREIS -${cut(f0)}") or not bar_ok(88) \
                 or not hud_text(m, data, 2, 72, str(f1).rjust(5)):
             fails.append("light crash: message / fare / patience bar not shown")
 
         # within the cooldown (0.5 s) another bump costs nothing
         crash(0x300)
         m.ticks(8)
-        if m.r16("fare") != f1 or m.r8("patience") != 80:
+        if m.r16("fare") != f1 or m.r8("patience") != 88:
             fails.append(f"cooldown: penalty applied twice (fare {m.r16('fare')}, "
                          f"patience {m.r8('patience')})")
 
-        # heavy crash: fare cut, tip halved, patience -40, sparks
+        # heavy crash: fare cut, tip halved, patience -25, sparks
         m.ticks(70)
         seen = c.seen.get(spark, 0)
         t_snd = m.now()
@@ -1384,11 +1384,11 @@ def rides(m, c, data, fails, shots, name, n=5):
         print(f"  heavy crash: fare {f1} -> {f2}, patience {m.r8('patience')}, "
               f"tip shift {m.r8('tip_shift')}, bonus {m.r16('bonus')} of "
               f"{m.r16('time_left')} s, spark frames {c.seen.get(spark, 0) - seen}")
-        if f2 != f1 - cut(f1) or m.r8("patience") != 40 or m.r8("tip_shift") != 1 \
+        if f2 != f1 - cut(f1) or m.r8("patience") != 63 or m.r8("tip_shift") != 1 \
                 or m.r16("bonus") != m.r16("time_left") >> 1:
             fails.append(f"heavy crash: fare {f1} -> {f2}, patience {m.r8('patience')}, "
                          f"tip shift {m.r8('tip_shift')}, bonus {m.r16('bonus')}")
-        if not msg_ok(f"CRASH! -${cut(f1)} BONUS/2") or not bar_ok(40):
+        if not msg_ok(f"CRASH! -${cut(f1)} BONUS/2") or not bar_ok(63):
             fails.append("heavy crash: message / patience bar not shown")
         if not 2 <= c.seen.get(spark, 0) - seen <= 6:
             fails.append(f"heavy crash: sparks shown in {c.seen.get(spark, 0) - seen} frames")
@@ -1399,6 +1399,7 @@ def rides(m, c, data, fails, shots, name, n=5):
         if not heard(m, t_snd, "snd_crash"):
             fails.append("heavy crash: no crash sound")
 
+        m.w8("patience", s["PAT_HEAVY"])     # (test hook: the last straw)
         # second heavy crash: patience 0 -> the passenger gets out unpaid
         # (inverted LCD polarity: sparks and runner inverted, too)
         m.tap("i")
@@ -1562,7 +1563,7 @@ def rides(m, c, data, fails, shots, name, n=5):
         print(f"  ram AI car: after {t} ticks fare {f0} -> {m.r16('fare')}, patience "
               f"{m.r8('patience')}, car stun {stun}, car x {m.r16('car_x')}")
         if m.r16("crashes") == crashes or m.r16("fare") != f0 - cut(f0) \
-                or m.r8("patience") != 80 or not 0 < stun < s["STUN_STEPS"] \
+                or m.r8("patience") != 88 or not 0 < stun < s["STUN_STEPS"] \
                 or m.r16("car_x") != cx or m.r16("pos_x") >= cx:
             fails.append("ramming an AI car: no crash penalty / car not stopped")
         if not msg_ok(f"AUA! PREIS -${cut(f0)}"):
@@ -1672,6 +1673,7 @@ def traffic_scenario(code, sym, data, shots):
         fails.append(f"minimap: taxi marker not at {want} after the teleport ({marks})")
     mm_bad += not minimap_ok(m, data)
     # sections along the map border, destination inside / outside of them
+    dest_seen = set()
     overlaps = c.overlaps                # (the taxi may be put into a building here)
     for x, y in ((200, 100), (8000, 100), (200, 4000), (8000, 4000), (4000, 2000)):
         for tx, ty in ((100, 60), (8100, 4050), (x, y)):
@@ -1691,10 +1693,14 @@ def traffic_scenario(code, sym, data, shots):
             got = m.arr16("mk_dest", 3)
             mm_bad += not minimap_ok(m, data)
             rx, ry = (x >> 7) - ox, (y >> 6) - oy
-            if not m.r8("mk_dest") or tuple(got[1:]) != want_d or \
+            inside = 0 <= (tx >> 7) - ox < 16 and 0 <= (ty >> 6) - oy < 16
+            dest_seen.add(inside)
+            if m.r8("mk_dest") != inside or inside and tuple(got[1:]) != want_d or \
                     not (0 <= rx < 16 and 0 <= ry < 16):
                 fails.append(f"minimap: destination {got} != {want_d}, taxi cell {rx, ry}")
     c.overlaps = overlaps
+    if dest_seen != {True, False}:
+        fails.append("minimap: destination inside and outside not both tested")
     if shots:
         screenshot(m, os.path.join(shots, "minimap.png"))
     print(f"  random drive: {ticks} ticks, {c.blits} frames, crashes {m.r16('crashes')}, "
@@ -1951,7 +1957,10 @@ def scenario(code, sym, data, cmdline, shots, name):
         m.tick()
         m.release("up", "left")
         m.ticks(3)
-    step("head-on into building", 120, "up")
+    for _ in range(5):                   # (how far it is depends on the drive so far)
+        step("head-on into building", 120, "up")
+        if m.r16("crashes"):
+            break
     if m.r16("crashes") == 0:
         fails.append("head-on crash not registered")
     if shots:
