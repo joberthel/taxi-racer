@@ -833,7 +833,7 @@ snd_tick:
         xor  ax, ax
 .set:   mov  bx, [cs:snd_cur]           ; AX = divisor to sound (0 = none)
         cmp  ax, bx
-        je   .r
+        je   .same
         mov  [cs:snd_cur], ax
         test ax, ax
         jz   .off
@@ -850,6 +850,13 @@ snd_tick:
         or   al, 3                      ; gate channel 2 + speaker data
         out  61h, al
 .r:     pop  bx
+        ret
+.same:  test ax, ax                     ; still playing: re-assert the gate
+        jz   .r                         ; every tick, in case anything else
+        in   al, 61h                    ; (keyboard acknowledge, BIOS) wrote
+        or   al, 3                      ; 61h without the speaker bits
+        out  61h, al
+        pop  bx
         ret
 .off:   in   al, 61h
         and  al, 0FCh
@@ -886,7 +893,10 @@ isr_keyboard:
 
 .ack_xt:
         in   al, 61h                    ; PC/XT acknowledge (pulse bit 7)
-        mov  ah, al
+        cmp  word [cs:snd_cur], 0       ; keep the speaker bits while a tone
+        je   .ack                       ; plays: some machines do not read
+        or   al, 3                      ; them back from 61h, and the write
+.ack:   mov  ah, al                     ; would silence every key press
         or   al, 80h
         out  61h, al
         mov  al, ah
