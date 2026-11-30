@@ -224,13 +224,14 @@ ARW_Y           equ 56
 PAT_XB          equ 66
 PAT_WB          equ 14
 PAT_Y           equ 11 * 8 + 1          ; top frame line (then 4 fill lines, frame)
-; HUD minimap: 64 x 64 metatiles as 2 px x 1 line each (the LCD aspect),
-; framed (2 px / 1 line, 2 px / 1 line gap), rows 12..20
+; HUD minimap: section of 16 x 16 metatiles, 8 px x 4 lines each, framed (2 px / 1 line, 2 px / 1 line gap), rows 12..20
 MM_XB           equ 62
 MM_WB           equ 16
 MM_Y            equ 99                  ; first map line (frame at 97, 164)
 MM_W            equ 128
 MM_H            equ 64
+MM_CELLS        equ 16                  ; metatiles per side
+MM_EDGE         equ 4                   ; taxi this close to the border: new section
 %if PAT_XB & 1 || PAT_WB & 1
   %error "patience bar must be word aligned"
 %endif
@@ -5218,117 +5219,218 @@ shift_raw:
         ret
 
 ; =============================================================================
-;  Minimap (HUD rows 12-20): drawn once, then only the markers change
+;  Minimap (HUD rows 12-20): the roads around the taxi. The section jumps
+;  when the taxi nears its border, otherwise only the markers change
 ; =============================================================================
 draw_minimap:
         mov  ax, VRAM_SEG
         mov  es, ax
-        mov  si, minimap
         mov  bx, (MM_Y - 2) * 2         ; row_lut index of the top frame line
         mov  cx, MM_H + 4               ; frame, gap, map lines, gap, frame
 .l:     mov  di, [row_lut + bx]
         add  di, MM_XB - 1
+        mov  ax, 300Ch                  ; sides (2 px, 2 px gap)
+        mov  dl, 0
         cmp  cx, MM_H + 4
         je   .edge
         cmp  cx, 1
-        je   .edge
-        mov  al, 0Ch                    ; left side (2 px, 2 px gap)
-        stosb
+        jne  .d
+.edge:  mov  ax, 0F00Fh
+        mov  dl, 0FFh
+.d:     stosb
         push cx
-        cmp  cx, MM_H + 3
-        je   .gap
-        cmp  cx, 2
-        je   .gap
-        mov  cx, MM_WB / 2
-        rep  movsw
-        jmp  .rs
-.gap:   xor  ax, ax
-        mov  cx, MM_WB / 2
-        rep  stosw
-.rs:    pop  cx
-        mov  al, 30h                    ; right side
-        stosb
-        jmp  .n
-.edge:  mov  al, 0Fh
-        stosb
-        mov  al, 0FFh
-        push cx
+        mov  al, dl
         mov  cx, MM_WB
         rep  stosb
         pop  cx
-        mov  al, 0F0h
+        mov  al, ah
         stosb
-.n:     add  bx, 2
+        add  bx, 2
         loop .l
+        mov  ax, [pos_x]
+        call mm_cell
+        call mm_center
+        mov  [mm_ox], ax
+        mov  ax, [pos_y]
+        call mm_cell_y
+        call mm_center
+        mov  [mm_oy], ax
+        jmp  mm_draw
+
+; AX = world x (mm_cell) / y (mm_cell_y) -> metatile. Clobbers CL.
+mm_cell:
+        shr  ax, 1
+mm_cell_y:
+        mov  cl, 6
+        shr  ax, cl
         ret
 
-; SI = marker shape (db lines, dw masks, bit 15 = left), BX = x, DX = line
-; inside the map -> XORed into VRAM (ES)
-mm_xor:
+; AX = metatile -> first metatile of a section centred on it
+mm_center:
+        sub  ax, MM_CELLS / 2
+        jns  .p
+        xor  ax, ax
+.p:     cmp  ax, MAP_BLOCKS - MM_CELLS
+        jbe  .r
+        mov  ax, MAP_BLOCKS - MM_CELLS
+.r:     ret
+
+; AX = taxi's metatile, BX = first metatile shown -> AX = the new one: the
+; section jumps only when the taxi is within MM_EDGE cells of its border.
+mm_follow:
+        mov  dx, ax
+        sub  dx, bx
+        sub  dx, MM_EDGE
+        cmp  dx, MM_CELLS - 2 * MM_EDGE
+        jae  mm_center
+        mov  ax, bx
+        ret
+
+; Section at (mm_ox, mm_oy) -> VRAM (ES): one byte x 4 lines per metatile.
+; Erases the markers.
+mm_draw:
+        mov  byte [mk_taxi], 0
+        mov  byte [mk_dest], 0
+        mov  bp, MM_Y * 2
+.row:   mov  bx, bp                     ; map row = oy + line / 4
+        sub  bx, MM_Y * 2
+        mov  cl, 3
+        shr  bx, cl
+        add  bx, [mm_oy]
+        shl  bx, cl                     ; 8 bytes per map row
+        mov  ax, [mm_ox]
+        mov  dx, ax
+        shr  ax, cl
+        add  bx, ax
+        mov  cx, dx
+        and  cl, 7
+        mov  dh, [minimap + bx]
+        inc  bx
+        shl  dh, cl
+        mov  ch, 8
+        sub  ch, cl                     ; bits left in DH
+        mov  di, mm_buf
+.c:     shl  dh, 1
+        sbb  al, al                     ; 00h / FFh
+        mov  [di], al
+        inc  di
+        dec  ch
+        jnz  .k
+        mov  dh, [minimap + bx]
+        inc  bx
+        mov  ch, 8
+.k:     cmp  di, mm_buf + MM_WB
+        jb   .c
+        mov  dx, 4
+.ln:    mov  si, mm_buf
+        mov  di, [row_lut + bp]
+        add  di, MM_XB
+        mov  cx, MM_WB / 2
+        rep  movsw
+        add  bp, 2
+        dec  dx
+        jnz  .ln
+        cmp  bp, (MM_Y + MM_H) * 2
+        jb   .row
+        ret
+
+; SI = marker record -> CL = shift, CH = lines, BX = byte column, BP =
+; row_lut entry of the first line, DI = save buffer, SI = shape data
+mm_place:
+        mov  bx, [si + 2]
         mov  cl, bl
         and  cl, 7
         shr  bx, 1
         shr  bx, 1
         shr  bx, 1
         add  bx, MM_XB
-        add  dx, MM_Y
-        shl  dx, 1
-        mov  bp, dx                     ; BP -> row_lut entry ([bp] = SS = DS)
+        mov  bp, [si + 4]
+        add  bp, MM_Y
+        shl  bp, 1
+        add  bp, row_lut
+        mov  di, [si + 8]
+        mov  si, [si + 6]
         lodsb
         mov  ch, al
-.l:     lodsw
-        shr  ax, cl
-        mov  di, [row_lut + bp]
+        ret
+
+; Marker record SI: background back, if drawn (ES = VRAM). Preserves SI.
+mk_restore:
+        cmp  byte [si], 0
+        je   .r
+        mov  byte [si], 0
+        push si
+        call mm_place
+        mov  si, di
+.l:     mov  di, [bp]
         add  di, bx
-        xor  [es:di], ah
-        xor  [es:di + 1], al
+        movsw
         add  bp, 2
         dec  ch
         jnz  .l
-        ret
-
-; SI = marker record (db drawn, dw x, line, shape), AL = shown, CX = x,
-; DX = line: XOR off at the old place / on at the new one, only on change
-mk_update:
-        mov  ah, [si]
-        test al, al
-        jz   .hide
-        test ah, ah
-        jz   .draw
-        cmp  cx, [si + 2]
-        jne  .move
-        cmp  dx, [si + 4]
-        je   .r
-.move:  call mk_xor_rec
-.draw:  mov  [si + 2], cx
-        mov  [si + 4], dx
-        mov  byte [si], 1
-        jmp  mk_xor_rec
-.hide:  test ah, ah
-        jz   .r
-        mov  byte [si], 0
-        jmp  mk_xor_rec
+        pop  si
 .r:     ret
 
-mk_xor_rec:
+; Marker record SI, AL = shown: save the background and draw the marker
+mk_draw:
+        test al, al
+        jz   .r
+        mov  [si], al
         push si
-        push cx
-        push dx
-        mov  bx, [si + 2]
-        mov  dx, [si + 4]
-        mov  si, [si + 6]
-        call mm_xor
-        pop  dx
-        pop  cx
+        call mm_place
+.l:     push di
+        mov  di, [bp]
+        add  di, bx
+        mov  dx, [es:di]
+        pop  di
+        mov  [di], dx
+        add  di, 2
+        lodsw                           ; opaque pixels
+        shr  ax, cl
+        not  ax
+        xchg al, ah
+        and  dx, ax
+        lodsw                           ; ink
+        shr  ax, cl
+        xchg al, ah
+        or   ax, dx
+        push di
+        mov  di, [bp]
+        add  di, bx
+        stosw
+        pop  di
+        add  bp, 2
+        dec  ch
+        jnz  .l
         pop  si
-        ret
+.r:     ret
+
+; Record SI: AL = wanted state, CX = x, DX = line -> ZF = 1 if nothing changed
+mk_same:
+        cmp  al, [si]
+        jne  .r
+        test al, al
+        jz   .r
+        cmp  cx, [si + 2]
+        jne  .r
+        cmp  dx, [si + 4]
+.r:     ret
 
 ; AX = world x, DX = world y, BL = marker width, BH = lines -> CX = x,
-; DX = line of its top-left corner in the map (centred, kept inside)
+; DX = line of its top-left corner in the section (centred, kept inside:
+; a point outside the section shows up on its border)
 mk_pos:
-        mov  cl, 6                      ; 128 px / 64 lines per map pixel / line
+        mov  cl, 4                      ; 16 px / lines per map pixel / line
         shr  ax, cl
         shr  dx, cl
+        dec  cl                         ; metatile = 8 px x 4 lines
+        mov  si, [mm_ox]
+        shl  si, cl
+        sub  ax, si
+        dec  cl
+        mov  si, [mm_oy]
+        shl  si, cl
+        sub  dx, si
         mov  cl, bl
         shr  cl, 1
         xor  ch, ch
@@ -5354,26 +5456,74 @@ mk_pos:
         mov  dx, ax
 .y2:    ret
 
-; Destination (hollow box, while a passenger is aboard) and taxi (blinking
-; block, 3.75 Hz) on the minimap. ES = VRAM.
+; Section of the map, destination (ringed dot, while a passenger is aboard)
+; and taxi (blinking block, 3.75 Hz). ES = VRAM.
 update_markers:
-        mov  ax, [tgt_x]
+        mov  ax, [pos_x]
+        call mm_cell
+        mov  bx, [mm_ox]
+        call mm_follow
+        mov  si, ax
+        mov  ax, [pos_y]
+        call mm_cell_y
+        mov  bx, [mm_oy]
+        call mm_follow
+        cmp  si, [mm_ox]
+        jne  .new
+        cmp  ax, [mm_oy]
+        je   .same
+.new:   mov  [mm_ox], si
+        mov  [mm_oy], ax
+        call mm_draw
+.same:  mov  ax, [tgt_x]
         mov  dx, [tgt_y]
-        mov  bx, 0508h
+        mov  bx, 0910h
         call mk_pos
+        add  cx, 4                      ; byte aligned: the shape is 16 px wide
+        and  cx, 0FFF8h
         xor  al, al
         cmp  byte [g_state], ST_IN_TAXI
         jne  .d
         inc  al
-.d:     mov  si, mk_dest
-        call mk_update
+.d:     mov  [mk_want], al
+        mov  [mk_nx], cx
+        mov  [mk_ny], dx
         mov  ax, [pos_x]
         mov  dx, [pos_y]
-        mov  bx, 0304h
+        mov  bx, 0708h
         call mk_pos
         mov  al, [g_blink]
         mov  si, mk_taxi
-        jmp  mk_update
+        call mk_same
+        jne  .upd
+        push cx
+        push dx
+        mov  al, [mk_want]
+        mov  cx, [mk_nx]
+        mov  dx, [mk_ny]
+        mov  si, mk_dest
+        call mk_same
+        pop  dx
+        pop  cx
+        jne  .upd
+        ret
+.upd:   push dx                         ; both off (taxi is on top), both on
+        push cx
+        mov  si, mk_taxi
+        call mk_restore
+        mov  si, mk_dest
+        call mk_restore
+        mov  ax, [mk_nx]
+        mov  [si + 2], ax
+        mov  ax, [mk_ny]
+        mov  [si + 4], ax
+        mov  al, [mk_want]
+        call mk_draw
+        mov  si, mk_taxi
+        pop  word [si + 2]
+        pop  word [si + 4]
+        mov  al, [g_blink]
+        jmp  mk_draw
 
 ; =============================================================================
 ;  Screens: title, shift evaluation, name entry; highscore file
@@ -6064,12 +6214,12 @@ fld_blit:       FIELD 21, HUD_COL + 11, 4, 1
 %if fld_blit - fld_account != (NUM_FIELDS - 1) * FIELD_SIZE
   %error "HUD fields must be contiguous"
 %endif
-; Minimap markers: db drawn, pad, dw x, line, shape; shapes: db lines, dw
-; masks (bit 15 = left pixel)
+; Minimap markers: db drawn, pad, dw x, line, shape, background; shapes:
+; db lines, dw opaque, ink per line (bit 15 = left pixel)
 mk_taxi         db 0, 0
-                dw 0, 0, mk_shape_taxi
+                dw 0, 0, mk_shape_taxi, mk_save_taxi
 mk_dest         db 0, 0
-                dw 0, 0, mk_shape_dest
+                dw 0, 0, mk_shape_dest, mk_save_dest
 
 ; --- Constants (checked against the binary by the endurance test) ---
         ALIGN 2
@@ -6195,10 +6345,24 @@ dirbit          db 2, 4, 8, 1           ; direction E, S, W, N -> attribute bit
 car_vh          dw 0400h, 0340h, 0480h  ; speed per type, 8.8 px per AI step
 car_vv          dw 0400h * ASPECT_Y / 256, 0340h * ASPECT_Y / 256, 0480h * ASPECT_Y / 256
 debris_v        db 2, -1,  -2, -1,  2, 1,  -2, 1        ; (vx, vy) per AI step
-mk_shape_taxi   db 3
-                dw 0F000h, 0F000h, 0F000h
-mk_shape_dest   db 5
-                dw 0FF00h, 0C300h, 0C300h, 0C300h, 0FF00h
+mk_shape_taxi   db 7
+                dw 0FF00h, 00000h
+                dw 0FF00h, 00000h
+                dw 0FF00h, 03C00h
+                dw 0FF00h, 03C00h
+                dw 0FF00h, 03C00h
+                dw 0FF00h, 00000h
+                dw 0FF00h, 00000h
+mk_shape_dest   db 9
+                dw 0FFFFh, 00000h
+                dw 0FFFFh, 03FFCh
+                dw 0FFFFh, 0300Ch
+                dw 0FFFFh, 033CCh
+                dw 0FFFFh, 033CCh
+                dw 0FFFFh, 033CCh
+                dw 0FFFFh, 0300Ch
+                dw 0FFFFh, 03FFCh
+                dw 0FFFFh, 00000h
 
 ; Patience bar frame line (pixels 532..639)
 bar_edge        db 0Fh
@@ -6487,6 +6651,14 @@ g_last          resw 1                  ; tick of the last game update
 g_dt            resw 1                  ; ticks since then
 g_timer         resw 1                  ; state timer (ticks)
 sec_acc         resw 1                  ; ticks towards the next second
+mm_ox           resw 1                  ; minimap: first metatile column / row
+mm_oy           resw 1
+mk_nx           resw 1                  ; destination marker: new place, shown
+mk_ny           resw 1
+mk_want         resw 1
+mk_save_taxi    resw 7                  ; VRAM under the markers
+mk_save_dest    resw 9
+mm_buf          resb MM_WB              ; one line of it
 tgt_x           resw 1                  ; passenger / destination point
 tgt_y           resw 1
 t_dx            resw 1                  ; target - taxi

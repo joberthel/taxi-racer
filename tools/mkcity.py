@@ -8,8 +8,8 @@ Three levels, all 1 bpp (bit set = ink = dark pixel on the LCD):
 plus per tile an attribute byte and 16 per-line collision spans (tile_hit).
 Attribute bits 0-3 are the lane directions N/E/S/W for the AI cars (junction
 centre tiles carry the two lanes crossing them); the generator checks that
-every lane leads on. Also the 64x64-metatile minimap (1 bpp, 2 px x 1 line
-per metatile) for the HUD.
+every lane leads on. Also the 64x64-metatile road map (1 bit per metatile)
+for the HUD.
 
 Usage: mkcity.py <output.inc> [preview.png] [--map city.png]
 """
@@ -1512,19 +1512,10 @@ def lane_check():
 
 
 def minimap():
-    """64 x 64 cells as 2 px x 1 line each (the LCD aspect): road cells (any
-    tile with lane bits) dark, river cells a 2x1 checker, the rest light.
-    16 bytes x 64 lines, MSB = left."""
-    out = []
-    for cy in range(MAP):
-        row = []
-        for cx in range(MAP):
-            m = metatiles[meta_names[grid[cy * MAP + cx]]]
-            road = any(tiles[t][2] & 0x0F for t in m)
-            v = 1 if road else ((cx + cy) & 1) if (cx, cy) in water else 0
-            row += [v, v]
-        out += [sum(row[b * 8 + i] << (7 - i) for i in range(8)) for b in range(16)]
-    return out
+    """64 x 64 cells, 1 bit each (MSB = left, 8 bytes per row): set for road
+    cells (any tile with lane bits)."""
+    road = [any(tiles[t][2] & 0x0F for t in metatiles[meta_names[g]]) for g in grid]
+    return [sum(road[b + i] << (7 - i) for i in range(8)) for b in range(0, MAP * MAP, 8)]
 
 
 def render(x0, y0, w, h):

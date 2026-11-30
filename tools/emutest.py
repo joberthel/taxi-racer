@@ -944,9 +944,10 @@ def leave(m, limit=40):
 
 
 def minimap_ok(m, data):
-    """VRAM minimap (frame, map, markers XORed at their recorded places)."""
+    """VRAM minimap (frame, map, opaque markers at their recorded places)."""
     s = m.sym
     xb, wb, y0 = s["MM_XB"], s["MM_WB"], s["MM_Y"]
+    ox, oy = m.r16("mm_ox"), m.r16("mm_oy")
     want = {}
     for line in range(-2, s["MM_H"] + 2):
         if line in (-2, s["MM_H"] + 1):
@@ -954,17 +955,21 @@ def minimap_ok(m, data):
         elif line in (-1, s["MM_H"]):
             row = [0x0C] + [0] * wb + [0x30]
         else:
-            row = [0x0C] + data["minimap"][line * wb:(line + 1) * wb] + [0x30]
+            bits = [data["minimap"][(oy + line // 4) * 8 + x // 8] >> (7 - x % 8) & 1
+                    for x in range(ox, ox + wb)]
+            row = [0x0C] + [0xFF * v for v in bits] + [0x30]
         want[line] = row
-    for rec, shape in (("mk_taxi", [0xF000] * 3),
-                       ("mk_dest", [0xFF00, 0xC300, 0xC300, 0xC300, 0xFF00])):
+    for rec, mask, shape in (
+            ("mk_dest", 0xFFFF, [0, 16380, 12300, 13260, 13260, 13260, 12300, 16380, 0]),
+            ("mk_taxi", 0xFF00, [0, 0, 15360, 15360, 15360, 0, 0])):
         b = m.mu.mem_read(PSP * 16 + s[rec], 6)
         if b[0]:
             x, y = int.from_bytes(b[2:4], "little"), int.from_bytes(b[4:6], "little")
-            for k, mask in enumerate(shape):
-                mask >>= x & 7
-                want[y + k][1 + x // 8] ^= mask >> 8
-                want[y + k][2 + x // 8] ^= mask & 0xFF
+            for k, ink in enumerate(shape):
+                keep, ink = ~(mask >> (x & 7)), ink >> (x & 7)
+                row, i = want[y + k], 1 + x // 8
+                row[i] = row[i] & (keep >> 8) & 0xFF | ink >> 8
+                row[i + 1] = row[i + 1] & keep & 0xFF | ink & 0xFF
     return all(list(m.vram_line(y0 + line)[xb - 1:xb + wb + 1]) == row
                for line, row in want.items())
 
@@ -1574,10 +1579,39 @@ def traffic_scenario(code, sym, data, shots):
         m.w16(var, v)
     m.ticks(40)
     marks.add(marker())
-    want = ((rail_x >> 6) - 2, (1952 >> 6) - 1)
+    ox, oy = (min(max(v - 8, 0), 48) for v in (rail_x >> 7, 1952 >> 6))
+    want = ((rail_x >> 4) - ox * 8 - 4, (1952 >> 4) - oy * 4 - 3)
+    if (m.r16("mm_ox"), m.r16("mm_oy")) != (ox, oy):
+        fails.append("minimap: section not centred on the taxi after the teleport")
     if want not in marks:
         fails.append(f"minimap: taxi marker not at {want} after the teleport ({marks})")
     mm_bad += not minimap_ok(m, data)
+    # sections along the map border, destination inside / outside of them
+    overlaps = c.overlaps                # (the taxi may be put into a building here)
+    for x, y in ((200, 100), (8000, 100), (200, 4000), (8000, 4000), (4000, 2000)):
+        for tx, ty in ((100, 60), (8100, 4050), (x, y)):
+            m.sync()
+            for var, v in (("pos_x", x), ("pos_y", y), ("tgt_x", tx), ("tgt_y", ty),
+                           ("vx", 0), ("vy", 0), ("v_fwd", 0), ("v_lat", 0),
+                           ("time_left", 99)):
+                m.w16(var, v)
+            m.w8("g_state", s["ST_IN_TAXI"])
+            m.w8("patience", 100)
+            m.w8("paused", 1)            # taxi and state stay as they are
+            m.ticks(24)
+            m.sync()
+            ox, oy = m.r16("mm_ox"), m.r16("mm_oy")
+            want_d = (min(max((tx >> 4) - ox * 8 - 8, 0), 112) + 4 & ~7,
+                      min(max((ty >> 4) - oy * 4 - 4, 0), 55))
+            got = m.arr16("mk_dest", 3)
+            mm_bad += not minimap_ok(m, data)
+            rx, ry = (x >> 7) - ox, (y >> 6) - oy
+            if not m.r8("mk_dest") or tuple(got[1:]) != want_d or \
+                    not (0 <= rx < 16 and 0 <= ry < 16):
+                fails.append(f"minimap: destination {got} != {want_d}, taxi cell {rx, ry}")
+    c.overlaps = overlaps
+    if shots:
+        screenshot(m, os.path.join(shots, "minimap.png"))
     print(f"  random drive: {ticks} ticks, {c.blits} frames, crashes {m.r16('crashes')}, "
           f"cars spawned {m.r16('car_spawns')}, pedestrians spawned {m.r16('ped_spawns')}, "
           f"spawns checked {c.spawns_checked}, cars given up waiting {m.r16('car_giveups')}")

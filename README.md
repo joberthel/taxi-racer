@@ -143,7 +143,7 @@ P freezes the game: physics, traffic, the passenger state machine, countdown and
 
 Right panel (8×8 cells, columns 60–79): title and sound mode ("Ton an / aus", row 0); account, fare, tip (live during a ride, then the last one paid), time left, rides (rows 1–5); destination name (6); the arrow (rows 7–9); status line (10); patience bar (11); the minimap (rows 12–20); FPS and blit time of the last second (21, used for measuring on the device); frame limiter and inverse mode (22). Below the viewport: key help and hints. The status line also shows "PAUSE". Numbers and texts use an own 8×8 font with direct VRAM writes and are redrawn only when changed.
 
-Minimap: the 64×64 metatiles as 2 px × 1 line each (128×64 px, matching the LCD aspect), road cells dark, the river as a 2×1 checker, framed. `tools/mkcity.py` precomputes the 1 KB bitmap; it is drawn once. Afterwards only two XOR markers change: the taxi (4×3 px, blinking at 3.75 Hz) and, while a passenger is aboard, the destination (8×5 px hollow box). They are redrawn only when they move or blink (at most 32 bytes of VRAM).
+Minimap: a section of 16×16 metatiles (about 4.5 × 6 screens) around the taxi, 8 px × 4 lines per metatile (128×64 px), only the roads, framed. It does not scroll: when the taxi comes within 4 metatiles of the section's border the section jumps and is centred on it (1 KB of VRAM), drawn from a 512-byte bitmap (1 bit per metatile) by `tools/mkcity.py`. Otherwise only two opaque markers with a light rim change (save-under): the taxi (8×7 px, blinking at 3.75 Hz) and, while a passenger is aboard, the destination (16×9 px ringed dot, kept on the border while it is outside the section).
 
 ## Renderer
 
