@@ -186,7 +186,14 @@ KEEP_X          equ 128                 ; despawn beyond the viewport + this (px
 KEEP_Y          equ 64                  ; ... (lines)
 WAIT_MAX        equ 45                  ; AI steps (3 s) blocked: gone if out of sight
 WAIT_KILL       equ 150                 ; 10 s blocked by other cars: gone anyway
-STUN_STEPS      equ 15                  ; a car stands 1 s after the taxi hit it
+STUN_STEPS      equ 30                  ; a car stands 2 s after the taxi hit it,
+STUN_LOOK_X     equ 16                  ;   counted from when this much room is ahead
+STUN_LOOK_Y     equ 8                   ;   (px / lines)
+HORN_X          equ 160                 ; cars this close to the taxi hear the horn
+HORN_Y          equ 72                  ;   (px / lines)
+SWERVE_STEPS    equ 15                  ; they swerve for 1..2 s,
+SWERVE_X        equ 6                   ;   this far off the lane centre (px / lines;
+SWERVE_Y        equ 4                   ;   the box stays inside its tile)
 GAP_X           equ 4                   ; cars stop this far before the taxi
 GAP_Y           equ 2                   ;   (px / lines)
 PED_V           equ 0180h               ; walking speed, 8.8 px per AI step (22 px/s)
@@ -1108,6 +1115,7 @@ handle_toggles:
         jne  .h
         mov  si, snd_horn
         call snd_play
+        call horn_cars
 .h:     ret
 
 ; AL = 1 if any of the three keys is down
@@ -3990,7 +3998,7 @@ q_vs_cars:
         clc
         ret
 
-; The taxi ran into an AI car (hit_car = car + 1): it stands for a second.
+; The taxi ran into an AI car (hit_car = car + 1): it stands for a while.
 ; Clobbers BX.
 car_bumped:
         mov  bl, [hit_car]
@@ -3998,6 +4006,7 @@ car_bumped:
         jz   .r
         xor  bh, bh
         mov  byte [car_stun + bx - 1], STUN_STEPS
+        mov  byte [car_hit + bx - 1], 1
 .r:     ret
 
 ; The taxi's box at its current position -> tb_x0..tb_y1
@@ -4032,8 +4041,9 @@ nb_vs_taxi:
         cmp  bl, 1
         jb   .e
         je   .s
-        cmp  bl, 2
-        je   .w
+        cmp  bl, 3
+        jb   .w
+        ja   .t                         ; 4: no gap at all
         sub  cx, GAP_Y                  ; N
         jmp  .t
 .e:     add  di, GAP_X
@@ -4156,13 +4166,120 @@ ai_step:
         mov  byte [ai_spawn], 1
         ret
 
+; The horn: 3 of 4 cars near the taxi swerve for a random time, mostly to
+; the side away from it. Clobbers AX, BX, CX, DX, SI, DI.
+horn_cars:
+        xor  di, di
+        xor  si, si
+.l:     cmp  byte [car_on + di], 0
+        je   .n
+        mov  ax, [car_x + si]
+        sub  ax, [pos_x]
+        mov  bx, ax                     ; BX = dx
+        call abs_ax
+        cmp  ax, HORN_X
+        ja   .n
+        mov  ax, [car_y + si]
+        sub  ax, [pos_y]
+        mov  dx, ax                     ; DX = dy
+        call abs_ax
+        cmp  ax, HORN_Y
+        ja   .n
+        mov  cx, 5                      ; (fresh bits for every car)
+.r:     call lfsr_next
+        loop .r
+        test al, 3
+        jz   .n                         ; does not care
+        test byte [car_dir + di], 1
+        jnz  .s                         ; N / S: swerves in x
+        mov  bx, dx
+.s:     mov  cl, 1
+        test bx, bx
+        jns  .p
+        neg  cl
+.p:     test al, 1Ch
+        jnz  .k
+        neg  cl                         ; 1 of 8 to the wrong side
+.k:     mov  [car_side + di], cl
+        and  ah, 15
+        add  ah, SWERVE_STEPS
+        mov  [car_swerve + di], ah
+.n:     inc  di
+        add  si, 2
+        cmp  di, NCAR
+        jb   .l
+        ret
+
+; Car DI (SI = 2 * DI): one step sideways towards its swerve offset, or back
+; to the lane centre; not if it would touch the taxi.
+car_shift:
+        xor  ax, ax                     ; AL = target offset, AH = step
+        cmp  byte [car_swerve + di], 0
+        je   .t
+        dec  byte [car_swerve + di]
+        mov  al, SWERVE_Y
+        test byte [car_dir + di], 1
+        jz   .v
+        mov  al, SWERVE_X
+.v:     cmp  byte [car_side + di], 0
+        jge  .t
+        neg  al
+.t:     sub  al, [car_off + di]
+        jz   .r
+        mov  ax, 1                      ; (MOV keeps the flags)
+        jg   .d
+        neg  ax
+.d:     mov  cx, [car_x + si]
+        mov  dx, [car_y + si]
+        mov  bl, [car_dir + di]
+        test bl, 1
+        jz   .h
+        shl  ax, 1                      ; 2 px sideways ...
+        add  cx, ax
+        jmp  .m
+.h:     add  dx, ax                     ; ... or 1 line
+.m:     mov  bh, al
+        mov  al, [car_type + di]
+        shl  al, 1
+        shl  al, 1
+        add  al, bl
+        call car_box_at
+        mov  bl, 4                      ; no gap
+        call nb_vs_taxi
+        jc   .r
+        mov  [car_x + si], cx
+        mov  [car_y + si], dx
+        add  [car_off + di], bh
+        call car_set_box
+.r:     ret
+
 ; Car DI (SI = 2 * DI): stunned, choose a direction at a tile centre, move
 car_step:
         cmp  byte [car_stun + di], 0
         je   .go
         dec  byte [car_stun + di]
-        ret
-.go:    cmp  byte [car_left + di], 0
+        mov  cx, [car_x + si]           ; taxi still in front: the time
+        mov  dx, [car_y + si]           ; starts over
+        mov  bl, [car_dir + di]
+        mov  ax, STUN_LOOK_X
+        test bl, 1
+        jz   .sh
+        mov  ax, STUN_LOOK_Y
+.sh:    call add_dir
+        mov  al, [car_type + di]
+        shl  al, 1
+        shl  al, 1
+        add  al, bl
+        call car_box_at
+        call nb_vs_taxi
+        jnc  .st
+        mov  byte [car_stun + di], STUN_STEPS
+.st:    ret
+.go:    mov  al, [car_swerve + di]
+        or   al, [car_off + di]
+        jz   .lane
+        call car_shift
+.lane:  cmp  byte [car_left + di], 0
         jne  .move
         call car_decide
         jnc  .move
@@ -4207,6 +4324,7 @@ car_step:
         jnz  .nb
         mov  ax, [car_n + si]           ; arrived at the claimed tile
         mov  [car_t + si], ax
+        mov  byte [car_hit + di], 0     ; really under way again
 .nb:    call car_set_box
         mov  byte [car_wait + di], 0
 .r:     ret
@@ -4219,7 +4337,10 @@ car_blocked:
         inc  ah
         cmp  al, 2
         jne  .c
-        cmp  ah, WAIT_MAX
+        cmp  byte [car_hit + di], 0     ; hit and the taxi is still in the way:
+        je   .k                         ; the time starts over
+        mov  byte [car_stun + di], STUN_STEPS
+.k:     cmp  ah, WAIT_MAX
         jbe  .c
         mov  ah, WAIT_MAX
 .c:     mov  [car_wait + di], ah
@@ -4242,6 +4363,7 @@ car_decide:
         and  al, 0Fh
         mov  [d_bits], al
         mov  byte [d_why], 0
+        mov  byte [d_turn], 0
         call lfsr_next
         and  al, 3
         mov  [d_try], al
@@ -4270,7 +4392,10 @@ car_decide:
         xor  al, al
         stc
         ret
-.wait:  mov  al, [d_why]
+.wait:  cmp  byte [d_turn], 0
+        je   .w1
+        mov  byte [car_swerve + di], 0  ; has to turn: back to the centre first
+.w1:    mov  al, [d_why]
         stc
         ret
 .go:    mov  [car_n + si], ax           ; BL = direction, AX = next tile
@@ -4305,7 +4430,11 @@ car_try:
         mov  ax, [d_next]
         call tile_held
         jc   .car
-        mov  cx, [car_x + si]
+        cmp  bl, [car_dir + di]         ; turns only from the lane centre
+        je   .str
+        cmp  byte [car_off + di], 0
+        jne  .turn
+.str:   mov  cx, [car_x + si]
         mov  dx, [car_y + si]
         mov  al, [car_type + di]
         shl  al, 1
@@ -4317,6 +4446,7 @@ car_try:
         mov  ax, [d_next]
         clc
         ret
+.turn:  mov  byte [d_turn], 1
 .car:   mov  byte [d_why], 1
         stc
         ret
@@ -4697,6 +4827,9 @@ car_spawn:
         mov  [car_left + di], al
         mov  [car_frac + di], al
         mov  [car_stun + di], al
+        mov  [car_hit + di], al
+        mov  [car_off + di], al
+        mov  [car_swerve + di], al
         mov  [car_wait + di], al
         mov  byte [car_on + di], 1
         inc  word [car_spawns]
@@ -6745,6 +6878,7 @@ d_bits          resb 1                  ; car_decide: lane bits of the tile,
 d_bit           resb 1                  ;   bit of the direction tried,
 d_why           resb 1                  ;   why a legal one was blocked (1 car, 2 taxi)
 d_try           resb 1                  ;   direction tried,
+d_turn          resb 1                  ;   a legal turn needs the lane centre first,
 d_rev           resb 1                  ;   straight back
 m_frac          resb 1                  ; car_step: tentative fraction and step
 m_inc           resb 1
@@ -6765,6 +6899,10 @@ car_left        resb NCAR               ; px / lines to the next tile centre
 car_frac        resb NCAR               ; sub-pixel position along the axis
 car_stun        resb NCAR               ; steps standing after a hit
 car_wait        resb NCAR               ; steps blocked
+car_hit         resb NCAR               ; 1 = hit, not under way again yet
+car_off         resb NCAR               ; signed offset off the lane centre (px / lines)
+car_swerve      resb NCAR               ; steps swerving (horn)
+car_side        resb NCAR               ; ... to this side (1 / -1)
 ped_on          resb NPED               ; pedestrians
 ped_dir         resb NPED
 ped_left        resb NPED

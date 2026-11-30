@@ -519,6 +519,7 @@ class Machine:
         s, n = self.sym, (self.sym["NCAR"], self.sym["NPED"], self.sym["NPART"])
         car = dict(on=self.arr8("car_on", n[0]), type=self.arr8("car_type", n[0]),
                    dir=self.arr8("car_dir", n[0]), stun=self.arr8("car_stun", n[0]),
+                   off=[v - 256 if v > 127 else v for v in self.arr8("car_off", n[0])],
                    x=self.arr16("car_x", n[0]), y=self.arr16("car_y", n[0]),
                    box=list(zip(*(self.arr16(k, n[0]) for k in
                                   ("car_bx0", "car_bx1", "car_by0", "car_by1")))))
@@ -653,6 +654,7 @@ class Checker:
         self.traffic_seen = 0           # frames with traffic sprites in the viewport
         self.bad = {}                   # traffic rule violations: name -> count
         self.prev_pools = None
+        self.swerves = 0
         self.stand = {}                 # car slot -> (x, y, first tick seen there)
         self.max_on = [0, 0, 0]
         self.spawns_checked = 0
@@ -858,7 +860,12 @@ class Checker:
             box = (x + o[0], x + o[1], y + o[2], y + o[3])
             if box != car["box"][i]:
                 self.fail("car box out of date")
-            if (y - 8) % 16 if d in (0, 2) else (x - 16) % 32:
+            off = car["off"][i]          # (swerving: off the centre by car_off)
+            if off:
+                self.swerves += 1
+            if abs(off) > (s["SWERVE_Y"] if d in (0, 2) else s["SWERVE_X"]):
+                self.fail("swerve offset too large")
+            if (y - off - 8) % 16 if d in (0, 2) else (x - off - 16) % 32:
                 self.fail("car off the lane centre line")
             for ty in range(box[2] // 16, box[3] // 16 + 1):
                 for tx in range(box[0] // 32, box[1] // 32 + 1):
@@ -1564,6 +1571,28 @@ def rides(m, c, data, fails, shots, name, n=5):
             fails.append("ramming an AI car: no thud")
         if shots:
             screenshot(m, os.path.join(shots, f"{name}_ram.png"))
+        # head-on: the taxi in front holds the stun; after it has left the car
+        # still stands for STUN_STEPS
+        m.sync()
+        w16("pos_x", cx + 52)
+        w16("pos_y", cy)
+        for var in ("vx", "vy", "v_fwd", "v_lat"):
+            w16(var, 0)
+        m.w8("car_stun", 1)
+        c.prev_pools = None
+        m.ticks(8 * (s["STUN_STEPS"] * 2 + 10))
+        held = m.r8("car_stun"), m.r16("car_x")
+        m.sync()
+        w16("pos_x", cx - 80)
+        m.ticks(8 * (s["STUN_STEPS"] - 4))
+        mid = m.r8("car_stun"), m.r16("car_x")
+        # (by now out of the stun)
+        m.ticks(8 * 10)
+        end = m.r8("car_stun"), m.r16("car_x")
+        print(f"  head-on: stun / x held {held}, left {mid}, after the timeout {end}")
+        if held[0] < s["STUN_STEPS"] - 1 or held[1] > cx + 26 or not mid[0] or mid[1] != held[1] \
+                or end[0] or end[1] <= cx:
+            fails.append("rammed car: timeout does not start when the taxi has left")
         m.traffic(False)
         status("ram done")
 
@@ -1600,6 +1629,8 @@ def traffic_scenario(code, sym, data, shots):
         m.press(*keys)
         m.ticks(rng.randint(10, 60))
         m.release(*keys)
+        if i % 3 == 1:
+            m.tap("h")                   # cars nearby swerve
         if i in (60, 140):
             m.tap("i")                   # inverted LCD (traffic sprites too)
         if i in (100, 180):
@@ -1673,6 +1704,9 @@ def traffic_scenario(code, sym, data, shots):
           f"{c.max_on[1]}/{s['NPED']}, particles {c.max_on[2]}/{s['NPART']}; frames "
           f"with traffic in view {c.traffic_seen - seen0}; taxi marker {sorted(marks)}")
     print(f"  mismatch={c.worst} overlaps={c.overlaps} rule violations={c.bad or 'none'}")
+    print(f"  horn: {c.swerves} car frames off the lane centre")
+    if not c.swerves:
+        fails.append("no car swerved at the horn")
     if c.worst:
         fails.append("viewport mismatch")
     if c.overlaps:
