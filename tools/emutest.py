@@ -15,6 +15,17 @@ penalties (fare, tip, patience, cooldown, sparks, HUD message and patience
 bar) and the bail-out at patience 0 and on timeout; ramming an AI car with
 a passenger aboard costs the same as a wall.
 
+Sound: writes to ports 42h / 43h / 61h are logged with the game's tick
+count, so the speaker frequency per timer tick can be rebuilt and compared
+with the sound tables of the binary: each sound effect is checked at its
+game event (boarding, payout, light / heavy crash, bail-out, countdown
+beeps, horn, start jingle), the priority rules (higher cuts in, lower is
+dropped, equal restarts, music resumes after an SFX), mute (silent at once,
+no speaker writes while muted), pause (state frozen, silent, no catch-up
+after resuming), the 300..2000 Hz range of every divisor and the speaker /
+PIT channel 2 state after ESC. The timer ISR's instructions per tick are
+reported.
+
 Traffic (AI cars, pedestrians, particles) is part of the reference picture
 (pre-shifted here independently from the raw sprite data). Per frame the
 checker also verifies the traffic rules: cars on lane centre lines, on lane
@@ -56,8 +67,11 @@ CACHE = 0x2000          # segment returned by INT 21h/48h
 STUB = 0x0050           # segment holding a lone IRET (original vectors)
 TICK_INSNS = 3000       # instructions per 120 Hz tick
 
-SC = dict(esc=0x01, i=0x17, s=0x1F, f=0x21, ctrl=0x1D, space=0x39, up=0x48, left=0x4B,
-          right=0x4D, down=0x50)
+SC = dict(esc=0x01, i=0x17, p=0x19, s=0x1F, f=0x21, h=0x23, m=0x32, ctrl=0x1D, space=0x39,
+          up=0x48, left=0x4B, right=0x4D, down=0x50)
+PIT_HZ = 1193182
+SOUNDS = ("snd_jingle", "snd_horn", "snd_board", "snd_warn", "snd_pay", "snd_thud",
+          "snd_crash", "snd_bail")
 
 
 def build_with_map():
@@ -105,6 +119,16 @@ class Machine:
         self.pit_latch = 0
         self.keys = []
         self.on_blit = None
+        # PC speaker: writes to 42h, 43h (channel 2 control words) and 61h,
+        # tagged with the game's own 32-bit tick count (tick_hi:tick_lo), so
+        # the speaker state can be rebuilt per timer tick (see speaker())
+        self.snd_log = []
+        self.port61 = 0
+        # BIOS teletype output (static labels, modes row) as a text grid
+        self.text_grid = [[" "] * 80 for _ in range(25)]
+        self.cursor = (0, 0)
+        # instructions per timer ISR call (isr_timer .. isr_keyboard)
+        self.isr_insns = []
 
         mu = self.mu = Uc(UC_ARCH_X86, UC_MODE_16)
         mu.mem_map(0, 0x100000)
@@ -134,9 +158,26 @@ class Machine:
         self.chunks, self.f_start, self.busy = 0, None, []
         a = PSP * 16 + sym["frame_start"]
         mu.hook_add(UC_HOOK_CODE, self._fstart, None, a, a)
+        self.frames, self.phys, self.phys0 = [], 0, 0
+        a = PSP * 16 + sym["phys_step"]
+        mu.hook_add(UC_HOOK_CODE, self._phys, None, a, a)
+        self.isr_at = PSP * 16 + sym["isr_timer"]
+        mu.hook_add(UC_HOOK_CODE, self._isr, None, self.isr_at,
+                    PSP * 16 + sym["isr_keyboard"] - 1)
+
+    def _isr(self, mu, address, *_):
+        if address == self.isr_at or not self.isr_insns:
+            self.isr_insns.append(0)
+        self.isr_insns[-1] += 1
 
     def _fstart(self, *_):
         self.f_start = self.chunks
+        # per frame: physics steps run in the frame before, its game dt
+        self.frames.append((self.phys - self.phys0, self.r16("g_dt")))
+        self.phys0 = self.phys
+
+    def _phys(self, *_):
+        self.phys += 1
 
     def _loop(self, mu, *_):
         if self.pause_at_loop:
@@ -193,7 +234,15 @@ class Machine:
                 mu.reg_write(UC_X86_REG_AX, 0x5003)
             elif ah == 0x00:
                 mu.mem_write(0xB8000, bytes(0x4000))
-            # 02h/0Eh (cursor, teletype): text is not rendered
+                self.text_grid = [[" "] * 80 for _ in range(25)]
+            elif ah == 0x02:                    # cursor: DH = row, DL = column
+                dx = mu.reg_read(UC_X86_REG_DX)
+                self.cursor = (dx >> 8, dx & 0xFF)
+            elif ah == 0x0E:                    # teletype (not rendered to VRAM)
+                r, col = self.cursor
+                if r < 25 and col < 80:
+                    self.text_grid[r][col] = chr(al)
+                self.cursor = (r + (col + 1) // 80, (col + 1) % 80)
         else:
             raise RuntimeError(f"unhandled INT {intno:02X}h")
 
@@ -207,11 +256,17 @@ class Machine:
             v = self.pit_latch & 0xFF
             self.pit_latch >>= 8
             return v
+        if port == 0x61:                        # PPI port B reads back its latch
+            return self.port61
         return 0
 
     def _out(self, mu, port, size, value, _):
         if port == 0x43 and value == 0:         # counter latch
             self.pit_latch = 5000
+        if port in (0x42, 0x61) or (port == 0x43 and value >> 6 == 2):
+            self.snd_log.append((self.now(), port, value))
+        if port == 0x61:
+            self.port61 = value
 
     def _hlt(self, mu, address, size, _):
         if self.f_start is not None:
@@ -328,6 +383,73 @@ class Machine:
 
     def vram_line(self, y):
         return self.mu.mem_read(0xB8000 + (y & 1) * 0x2000 + (y >> 1) * 80, 80)
+
+    def text(self, row, col, n):
+        """BIOS teletype text at (row, col), n characters."""
+        return "".join(self.text_grid[row][col:col + n])
+
+    # --- sound ----------------------------------------------------------------
+    def now(self):
+        """The game's tick count (32 bit, incremented by its timer ISR)."""
+        return self.r16("tick_hi") << 16 | self.r16("tick_lo")
+
+    def speaker(self, t0, t1=None):
+        """Sounding PIT divisor per game tick t0 .. t1 - 1 (0 = silent: gate
+        or speaker bit of port 61h off), rebuilt from the port writes: the
+        state after all writes of a tick (the ISR plays one step per tick)."""
+        t1 = self.now() + 1 if t1 is None else t1
+        div, lo, p61, out, i, log = 0, None, 0, [], 0, self.snd_log
+
+        def apply(port, v):
+            nonlocal div, lo, p61
+            if port == 0x43:
+                lo = None                       # control word: lo byte next
+            elif port == 0x42:
+                if lo is None:
+                    lo = v
+                else:
+                    div, lo = lo | v << 8, None
+            else:
+                p61 = v
+        while i < len(log) and log[i][0] < t0:
+            apply(*log[i][1:])
+            i += 1
+        for t in range(t0, t1):
+            while i < len(log) and log[i][0] == t:
+                apply(*log[i][1:])
+                i += 1
+            out.append(div if p61 & 3 == 3 else 0)
+        return out
+
+    def divisors(self):
+        """All divisors written to channel 2."""
+        out, lo = [], None
+        for _, port, v in self.snd_log:
+            if port == 0x43:
+                lo = None
+            elif port == 0x42:
+                if lo is None:
+                    lo = v
+                else:
+                    out.append(lo | v << 8)
+                    lo = None
+        return out
+
+    def sound_writes(self, since):
+        """Port writes from log index since on that could make a sound:
+        divisors, channel 2 control words, port 61h with bit 0 or 1 set."""
+        return [e for e in self.snd_log[since:] if e[1] != 0x61 or e[2] & 3]
+
+    def sound(self, name):
+        """(priority, per-tick divisors) of a sound table in the binary."""
+        a = PSP * 16 + self.sym[name]
+        mem, out, i = self.mu.mem_read(a, 1024), [], 2
+        while mem[i + 2]:
+            div, t, sw = int.from_bytes(mem[i:i + 2], "little"), mem[i + 2], mem[i + 3]
+            sw -= 256 if sw > 127 else 0
+            out += [(div + k * sw) & 0xFFFF for k in range(t)]
+            i += 4
+        return mem[0], out
 
 
 class Checker:
@@ -647,6 +769,116 @@ def minimap_ok(m, data):
                for line, row in want.items())
 
 
+def find(trace, seq, start=0):
+    """Index of the first complete occurrence of seq in trace (-1: none)."""
+    n = len(seq)
+    for i in range(start, len(trace) - n + 1):
+        if trace[i:i + n] == seq:
+            return i
+    return -1
+
+
+def heard(m, t0, name):
+    """True if the sound table name played completely since tick t0."""
+    return find(m.speaker(t0), m.sound(name)[1]) >= 0
+
+
+def from_first(trace):
+    """The trace from its first sounding tick on ([] if silent)."""
+    return next((trace[i:] for i, d in enumerate(trace) if d), [])
+
+
+def interrupted(trace, first, second):
+    """-> k if trace (from its first sounding tick) is first[:k] + second,
+    0 < k < len(first), then silence (second cut into first), else None."""
+    if not trace or trace[-1]:
+        return None                      # (still sounding)
+    end = max(i for i, d in enumerate(trace) if d) + 1
+    k = end - len(second)
+    if 0 < k < len(first) and trace[:k] == first[:k] and trace[k:end] == second:
+        return k
+    return None
+
+
+def exit_sound_ok(m):
+    """After ESC: speaker off, channel 2 left in the BIOS beep setup (mode 3,
+    divisor 0533h, both bytes written)."""
+    tail = [(p, v) for _, p, v in m.snd_log[-3:]]
+    return not m.port61 & 3 and tail == [(0x43, 0xB6), (0x42, 0x33), (0x42, 0x05)]
+
+
+def freqs_ok(m):
+    """All divisors written to channel 2 sound within 300..2000 Hz."""
+    return all(300 <= PIT_HZ / d <= 2000 for d in m.divisors())
+
+
+def game_state(m):
+    """Everything the simulation advances: taxi, game, timers, traffic."""
+    words = ("pos_x", "pos_xf", "pos_y", "pos_yf", "vx", "vy", "v_fwd", "v_lat", "cam_x",
+             "cam_y", "g_timer", "sec_acc", "time_left", "fare", "bonus", "account", "rides",
+             "lfsr", "crash_cool", "fx_timer", "car_spawns", "ped_spawns", "crashes")
+    return tuple(m.r16(k) for k in words) + tuple(m.r8(k) for k in (
+        "theta", "g_state", "patience", "ai_phase")) + tuple(map(str, m.pools()))
+
+
+def pause_check(m, c, data, fails, label, drive):
+    """P (while driving if drive) with a sound playing: the game state stays
+    frozen (taxi, timers, countdown, traffic), the speaker goes off at once
+    and stays silent (H is ignored), the status line shows PAUSE and the
+    frames are still drawn byte-exact (also when I inverts the LCD meanwhile);
+    P again resumes without a time jump (no physics burst or game dt for the
+    paused ticks) and restores the status line."""
+    if drive:
+        m.press("up")                    # held through the pause
+    m.tap("h")                           # horn plays
+    m.ticks(10)
+    if not m.speaker(m.now())[-1]:
+        fails.append(f"{label}: horn not playing before the pause")
+    msg = m.r16("msg_ptr")
+    m.tap("p")
+    m.ticks(12)
+    t0, n0, blits0, before = m.now(), len(m.snd_log), c.blits, game_state(m)
+    m.tap("h")                           # (no horn while paused)
+    m.ticks(80)
+    m.tap("i")                           # still drawn: inverted and back
+    m.ticks(80)
+    m.tap("i")
+    m.ticks(80)
+    after = game_state(m)
+    off = not any(m.speaker(t0 - 2)) and not m.sound_writes(n0) and not m.r8("snd_on")
+    shown = hud_text(m, data, 10, 60, "PAUSE - P: WEITER".ljust(20))
+    print(f"  {label}: paused {m.now() - t0} ticks, frozen {before == after}, "
+          f"silent {off}, frames drawn {c.blits - blits0}")
+    if not m.r8("paused") or before != after:
+        fails.append(f"{label}: game state not frozen")
+    if not off or m.port61 & 3:
+        fails.append(f"{label}: speaker not off while paused")
+    if not shown or c.blits - blits0 < 20:
+        fails.append(f"{label}: PAUSE not shown / no frames drawn")
+    steps = sum(f[0] for f in m.frames[-25:])
+    clock = m.r16("time_left") * 120 - m.r16("sec_acc")
+    m.tap("p")
+    f0 = len(m.frames)
+    m.ticks(40)
+    m.sync()
+    # first frames after the resume: physics steps and game dt as usual
+    # (2-3 steps, 8-12 ticks per frame), no burst for the paused time
+    burst = max(m.frames[f0:])
+    ran = clock - (m.r16("time_left") * 120 - m.r16("sec_acc"))
+    print(f"  {label}: physics steps while paused {steps}; after the resume max "
+          f"{burst[0]} steps / frame, max game dt {max(f[1] for f in m.frames[f0:])} ticks, "
+          f"countdown ran {ran} ticks")
+    if m.r8("paused") or steps or burst[0] > 3 or max(f[1] for f in m.frames[f0:]) > 16 \
+            or m.r16("msg_ptr") != msg or (m.r16("time_left") and not 0 < ran <= 60):
+        fails.append(f"{label}: resume with a time jump ({burst}, countdown {ran})")
+    text = bytes(m.mu.mem_read(PSP * 16 + msg, 20)).decode()
+    if not hud_text(m, data, 10, 60, text):
+        fails.append(f"{label}: status line not restored after the pause")
+    if drive:
+        m.release("up")
+        m.ticks(4)
+
+
 def screenshot(m, path):
     from PIL import Image
     img = Image.new("1", (640, 200))
@@ -783,6 +1015,7 @@ def rides(m, c, data, fails, shots, name, n=5):
             m.ticks(6)
             if m.r8("g_state") != 0:
                 fails.append("boarded while driving fast")
+        t_board = m.now()
         if not stop_near(px, py):
             fails.append(f"ride {k}: no free road next to the passenger at ({px},{py})")
             break
@@ -794,6 +1027,8 @@ def rides(m, c, data, fails, shots, name, n=5):
                          f"v {m.s16('vx')},{m.s16('vy')})")
             break
         m.ticks(80)
+        if not heard(m, t_board, "snd_board"):
+            fails.append(f"ride {k}: no boarding sound")
         fare, t = m.r16("fare"), m.r16("time_left")
         dx, dy = m.r16("tgt_x"), m.r16("tgt_y")
         idx = (m.r16("name_ptr") - names) // 20
@@ -809,12 +1044,13 @@ def rides(m, c, data, fails, shots, name, n=5):
             fails.append(f"ride {k}: boarded passenger not replaced ({before} -> {after})")
         if k == 0:
             check_arrows()
+            pause_check(m, c, data, fails, "pause in a ride", False)
         if (dx, dy) == (px, py) or abs(dx - px) + abs(dy - py) * 2.5 < 1000:
             fails.append(f"ride {k}: destination too close")
         if shots and k == 0:
             m.ticks(16)
             screenshot(m, os.path.join(shots, f"{name}_ride.png"))
-        acc = m.r16("account")
+        acc, t_pay = m.r16("account"), m.now()
         if not stop_near(dx, dy):
             fails.append(f"ride {k}: no free road next to the destination ({dx},{dy})")
             break
@@ -828,6 +1064,8 @@ def rides(m, c, data, fails, shots, name, n=5):
         m.ticks(140)
         if not hud_text(m, data, 1, 72, str(m.r16("account")).rjust(5)):
             fails.append(f"ride {k}: account not shown in the HUD")
+        if not heard(m, t_pay, "snd_pay"):
+            fails.append(f"ride {k}: no payout sound")
     status("rides done")
 
     def bar_ok(p):
@@ -887,8 +1125,11 @@ def rides(m, c, data, fails, shots, name, n=5):
 
         # light crash: fare -19 %, patience -20, message
         f0, acc, rides0 = m.r16("fare"), m.r16("account"), m.r16("rides")
+        t_snd = m.now()
         crash(0x300)
         m.ticks(8)
+        if not heard(m, t_snd, "snd_thud"):
+            fails.append("light crash: no thud")
         f1 = m.r16("fare")
         print(f"  light crash: fare {f0} -> {f1}, patience {m.r8('patience')}, "
               f"tip shift {m.r8('tip_shift')}")
@@ -909,6 +1150,7 @@ def rides(m, c, data, fails, shots, name, n=5):
         # heavy crash: fare cut, tip halved, patience -40, sparks
         m.ticks(70)
         seen = c.seen.get(spark, 0)
+        t_snd = m.now()
         place(wall - 2, 2432)
         w16("vx", 0x700)
         m.resume()
@@ -939,11 +1181,14 @@ def rides(m, c, data, fails, shots, name, n=5):
         m.ticks(16)
         if m.ov_slot(s["OV_FX"])[0]:
             fails.append("sparks do not vanish")
+        if not heard(m, t_snd, "snd_crash"):
+            fails.append("heavy crash: no crash sound")
 
         # second heavy crash: patience 0 -> the passenger gets out unpaid
         # (inverted LCD polarity: sparks and runner inverted, too)
         m.tap("i")
         m.ticks(70)
+        t_snd = m.now()
         crash(0x700)
         if m.r8("g_state") != st["ST_BAIL_OUT"] or m.r16("fare") or m.r16("bonus") \
                 or m.r16("account") != acc or m.r16("rides") != rides0:
@@ -981,23 +1226,37 @@ def rides(m, c, data, fails, shots, name, n=5):
 
         runs_off("bail patience")
         m.tap("i")
+        if not heard(m, t_snd, "snd_bail"):
+            fails.append("bail-out (patience): no sad sound")
 
         # time is up -> the passenger gets out unpaid
         if not board(7):
             fails.append(f"timeout ride: no boarding (state {m.r8('g_state')})")
             return
         m.sync()
-        w16("time_left", 2)
-        t = 0
-        while m.r8("g_state") == st["ST_IN_TAXI"] and t < 400:
+        w16("time_left", 6)
+        t, t_snd = 0, m.now()
+        while m.r8("g_state") == st["ST_IN_TAXI"] and t < 900:
             m.ticks(4)
             t += 4
         m.ticks(8)
         print(f"  timeout after {t} ticks: state {m.r8('g_state')}, fare {m.r16('fare')}")
-        if m.r8("g_state") != st["ST_BAIL_OUT"] or not 120 <= t <= 252 or m.r16("fare") \
+        if m.r8("g_state") != st["ST_BAIL_OUT"] or not 600 <= t <= 732 or m.r16("fare") \
                 or m.r16("account") != acc or not msg_ok("ZU SP[T! $0, TSCH]SS"):
             fails.append(f"timeout: no bail-out (state {m.r8('g_state')}, after {t} ticks)")
         runs_off("bail timeout")
+        # countdown: a beep at 5, 4, 3, 2 and 1 s left, then the bail-out sound
+        tr, warn = m.speaker(t_snd), m.sound("snd_warn")[1]
+        beeps, i = [], find(tr, warn)
+        while i >= 0:
+            beeps.append(i)
+            i = find(tr, warn, i + len(warn))
+        gaps = [b - a for a, b in zip(beeps, beeps[1:])]
+        bail = find(tr, m.sound("snd_bail")[1])
+        print(f"  countdown beeps at ticks {beeps}, bail-out sound at {bail}")
+        if len(beeps) != 5 or not all(112 <= g <= 128 for g in gaps) \
+                or not 112 <= bail - beeps[-1] <= 128:
+            fails.append(f"countdown: beeps {beeps}, bail-out sound at {bail}")
         status("bail-outs done")
 
         # ram an AI car with a passenger aboard: the taxi bounces like off
@@ -1021,7 +1280,7 @@ def rides(m, c, data, fails, shots, name, n=5):
                        ("car_by0", cy + o[2]), ("car_by1", cy + o[3])):
             m.mu.mem_write(PSP * 16 + s[var] + 2 * k, (v & 0xFFFF).to_bytes(2, "little"))
         c.prev_pools = None              # (placed by hand, not spawned)
-        crashes = m.r16("crashes")
+        crashes, t_snd = m.r16("crashes"), m.now()
         m.press("up")
         m.resume()
         for t in range(120):
@@ -1039,6 +1298,8 @@ def rides(m, c, data, fails, shots, name, n=5):
             fails.append("ramming an AI car: no crash penalty / car not stopped")
         if not msg_ok(f"AUA! PREIS -${cut(f0)}"):
             fails.append("ramming an AI car: message not shown")
+        if not heard(m, t_snd, "snd_thud"):
+            fails.append("ramming an AI car: no thud")
         if shots:
             screenshot(m, os.path.join(shots, f"{name}_ram.png"))
         m.traffic(False)
@@ -1083,6 +1344,8 @@ def traffic_scenario(code, sym, data, shots):
             m.tap("i")                   # inverted LCD (traffic sprites too)
         if i in (100, 180):
             m.tap("i")
+        if i == 120:
+            pause_check(m, c, data, fails, "pause in traffic", True)
         if i % 20 == 5:
             m.sync()
             blink.add(m.r8("mk_taxi"))
@@ -1135,11 +1398,170 @@ def traffic_scenario(code, sym, data, shots):
         fails.append("traffic rarely visible")
     if len(marks) < 2 or blink != {0, 1} or mm_bad:
         fails.append(f"minimap: taxi marker at {marks}, blink {blink}, {mm_bad} bad checks")
+    if not freqs_ok(m):
+        fails.append("frequency outside 300..2000 Hz")
     busy = sorted(m.busy)
     if busy:
         print(f"  work per frame (instructions, +-{TICK_INSNS // 10}): median "
               f"{busy[len(busy) // 2]}, 90 % {busy[len(busy) * 9 // 10]}, max {busy[-1]} "
               f"(15 FPS limiter budget here: {8 * TICK_INSNS})")
+    print(f"  {'OK' if not fails else 'FAILED: ' + '; '.join(fails)}")
+    return not fails
+
+
+def sound_scenario(code, sym, data):
+    """PC speaker: the sound tables (300..2000 Hz), the start jingle on the
+    music layer interrupted by the horn and resumed where it stopped; a
+    higher priority SFX cuts into a lower one, a lower one is dropped while
+    a higher one plays, an equal one restarts; M silences at once, nothing
+    is written to the speaker while muted, M again unmutes (HUD "Ton
+    aus / an"); ESC while a sound plays leaves the speaker off and channel 2
+    in the BIOS setup. Reports the timer ISR's instructions per tick."""
+    m = Machine(code, sym, "")
+    c = Checker(m, data)
+    s, fails = sym, []
+    print("[sound]")
+    for _ in range(2000):
+        if m.vec[9] != (STUB, 0):
+            break
+        m.tick()
+    snd = {n: m.sound(n) for n in SOUNDS}
+    for n, (prio, seq) in snd.items():
+        f = [PIT_HZ / d for d in seq if d]
+        print(f"  {n[4:]:7s} priority {prio:3d}, {len(seq):3d} ticks, "
+              f"{min(f):4.0f}..{max(f):4.0f} Hz")
+        if not all(300 <= v <= 2000 for v in f):
+            fails.append(f"{n}: frequency outside 300..2000 Hz")
+    if snd["snd_jingle"][0] != 1 or len({p for p, _ in snd.values()}) != len(snd):
+        fails.append("priorities: music must be 1, SFX distinct")
+    J, H = snd["snd_jingle"][1], snd["snd_horn"][1]
+    T, C = snd["snd_thud"][1], snd["snd_crash"][1]
+    # music layer: the horn cuts into the start jingle, which then goes on
+    # where it stopped
+    m.ticks(30)
+    if m.text(0, 73, 7) != "Ton an ":
+        fails.append(f"HUD: sound mode shown as {m.text(0, 73, 7)!r}")
+    m.tap("h")
+    m.ticks(200)
+    tr = from_first(m.speaker(0))
+    k = next((i for i, (a, b) in enumerate(zip(tr, J)) if a != b), len(J))
+    ok = 0 < k < len(J) and tr[:len(J) + len(H)] == J[:k] + H + J[k:] \
+        and not any(tr[len(J) + len(H):])
+    print(f"  jingle cut by the horn after {k} ticks, then resumed: {ok}")
+    if not ok:
+        fails.append("music: not interrupted by the horn / not resumed")
+
+    m.traffic(False)
+
+    def place(x, y, v=0):
+        m.sync()
+        for var, val in (("pos_x", x), ("pos_xf", 0), ("pos_y", y), ("pos_yf", 0),
+                         ("vx", v), ("vy", 0), ("v_fwd", 0), ("v_lat", 0)):
+            m.w16(var, val)
+        m.w8("theta", 0)
+        m.w8("spr_idx", 0)
+
+    def stop():
+        m.sync()
+        for var in ("vx", "vy"):
+            m.w16(var, 0)
+    # the bridge railing south of the start (as in the crash rides)
+    wall = next(x for x in range(3880, 3960) if (place(x, 2432), c.overlap())[1]) - 1
+
+    # higher priority cuts in: horn, then a light crash (thud)
+    place(wall - 40, 2432)
+    t0 = m.now()
+    m.tap("h")
+    m.ticks(20)
+    place(wall - 2, 2432, 0x300)
+    m.ticks(12)
+    stop()
+    m.ticks(60)
+    k1 = interrupted(from_first(m.speaker(t0)), H, T)
+    # lower priority dropped: heavy crash, then the horn while it plays
+    t0 = m.now()
+    place(wall - 2, 2432, 0x700)
+    m.resume()
+    for _ in range(24):
+        m.tick()
+        prio = m.mu.mem_read(PSP * 16 + s["snd_sfx"] + s["L_PRIO"], 1)[0]
+        if m.r16("snd_sfx") and prio == s["PRIO_CRASH"]:
+            break
+    m.tap("h")
+    m.ticks(12)
+    stop()
+    m.ticks(60)
+    tr = from_first(m.speaker(t0))
+    ok2 = tr[:len(C)] == C and not any(tr[len(C):])
+    # equal priority restarts
+    t0 = m.now()
+    m.tap("h")
+    m.ticks(12)
+    m.tap("h")
+    m.ticks(60)
+    k3 = interrupted(from_first(m.speaker(t0)), H, H)
+    print(f"  priorities: thud cuts the horn after {k1} ticks, horn dropped during the "
+          f"crash noise {ok2}, horn restarts the horn after {k3} ticks")
+    if k1 is None or not ok2 or k3 is None:
+        fails.append("priority rules broken")
+
+    # M: silent at once, nothing written while muted, M again: sound back
+    m.tap("h")
+    m.ticks(6)
+    t0 = m.now()
+    m.tap("m")
+    m.ticks(16)
+    tr = m.speaker(t0)
+    lat = next((i for i in range(len(tr)) if not any(tr[i:])), None)
+    shown = m.text(0, 73, 7)
+    print(f"  mute: speaker off {lat} ticks after the key press, HUD {shown!r}")
+    if not m.r8("snd_off") or lat is None or lat > 12 or m.port61 & 3 or shown != "Ton aus":
+        fails.append(f"mute: not silent at once ({lat} ticks, HUD {shown!r})")
+    n0, crashes = len(m.snd_log), m.r16("crashes")
+    m.tap("h")
+    m.ticks(20)
+    place(wall - 2, 2432, 0x700)
+    m.ticks(12)
+    stop()
+    m.ticks(40)
+    quiet = not m.sound_writes(n0) and not m.r8("snd_on")
+    print(f"  muted: horn and crash ({m.r16('crashes') - crashes}) -> speaker writes "
+          f"{len(m.sound_writes(n0))}")
+    if not quiet or m.r16("crashes") == crashes:
+        fails.append("mute: sound activity while muted")
+    m.tap("m")
+    m.ticks(12)
+    t0 = m.now()
+    m.tap("h")
+    m.ticks(60)
+    if m.r8("snd_off") or m.text(0, 73, 7) != "Ton an " or not heard(m, t0, "snd_horn"):
+        fails.append("unmute: no sound / HUD not updated")
+
+    # ESC while the horn plays: speaker off, channel 2 sane
+    m.tap("h")
+    m.ticks(6)
+    playing = bool(m.speaker(m.now())[-1])
+    m.tap("esc")
+    for _ in range(50):
+        m.tick()
+        if m.exited:
+            break
+    print(f"  exit while a sound plays ({playing}): speaker off {not m.port61 & 3}, "
+          f"channel 2 {m.snd_log[-3:]}")
+    if not playing or not m.exited or not exit_sound_ok(m):
+        fails.append("exit: speaker / PIT channel 2 not left sane")
+    if not freqs_ok(m):
+        fails.append("frequency outside 300..2000 Hz")
+    if c.worst:
+        fails.append("viewport mismatch")
+
+    # timer ISR cost per tick (instructions, BIOS chaining every 6.6 ticks)
+    counts = m.isr_insns
+    idle = [n for n in counts if n <= 11]
+    play = sorted(n for n in counts if n > 11)
+    print(f"  timer ISR: {len(counts)} ticks, silent {max(idle)} instructions (9 without "
+          f"the sound check), playing {len(play)} ticks: median {play[len(play) // 2]}, "
+          f"max {play[-1]} instructions")
     print(f"  {'OK' if not fails else 'FAILED: ' + '; '.join(fails)}")
     return not fails
 
@@ -1175,6 +1597,11 @@ def scenario(code, sym, data, cmdline, shots, name):
     step("gas east", 160, "up", coast=0)
     if m.s16("v_fwd") < 0x300 or m.r16("pos_x") <= x0 + 100:
         fails.append("taxi does not accelerate")
+    jingle, tr = m.sound("snd_jingle")[1], m.speaker(0)
+    i = find(tr, jingle)
+    print(f"  start jingle (music layer): {len(jingle)} ticks, played from tick {i}")
+    if i < 0 or any(tr[i + len(jingle):]):
+        fails.append("start jingle not played")
     for off, want in ((250, 0), (5, 0), (240, 240)):
         # invisible deviations (sprite still axis-parallel) are pulled onto
         # the axis while driving straight; visible angles stay untouched
@@ -1297,6 +1724,10 @@ def scenario(code, sym, data, cmdline, shots, name):
         fails.append("no exit on ESC")
     if m.vec[8] != (STUB, 0) or m.vec[9] != (STUB, 0):
         fails.append("interrupt vectors not restored")
+    if not exit_sound_ok(m):
+        fails.append(f"speaker / PIT channel 2 not left sane at exit {m.snd_log[-4:]}")
+    if not freqs_ok(m):
+        fails.append("frequency outside 300..2000 Hz")
     if c.bad:
         fails.append(f"traffic rules violated: {c.bad}")
     busy = sorted(m.busy)
@@ -1324,6 +1755,7 @@ def main():
 
     ok = scenario(code, sym, data, "", args.shots, "default")
     ok = traffic_scenario(code, sym, data, args.shots) and ok
+    ok = sound_scenario(code, sym, data) and ok
     print("ALL OK" if ok else "FAILURES")
     sys.exit(0 if ok else 1)
 

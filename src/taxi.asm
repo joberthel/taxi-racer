@@ -27,7 +27,10 @@
 ;    reserve tiles, the taxi collides with them (AABB -> crash penalties);
 ;    pre-shifted sprites clipped into the tile cache, dirty-rect blits
 ;  - HUD minimap of the road network with blinking taxi / destination marker
-;  - ESC: clean exit (PIT, vectors, video mode, BDA keyboard state)
+;  - Sound: PC speaker (PIT channel 2) driven from the 120 Hz ISR, an SFX
+;    layer with priorities over a music layer (priority 1), note tables
+;    (divisor, ticks, sweep) of 300..2000 Hz; M mutes, P pauses
+;  - ESC: clean exit (speaker, PIT, vectors, video mode, BDA keyboard state)
 ; =============================================================================
 
         CPU 8086
@@ -216,10 +219,42 @@ MM_H            equ 64
   %error "patience bar must be word aligned"
 %endif
 
+; Sound (PIT channel 2 -> PC speaker / piezo). The piezo of the device
+; reproduces about 300..2000 Hz; the note macros refuse anything outside.
+PIT_HZ          equ 1193182
+SND_MIN_HZ      equ 300
+SND_MAX_HZ      equ 2000
+SND_BIOS_DIV    equ 0533h               ; BIOS beep divisor (896 Hz), left at exit
+WARN_SECS       equ 5                   ; beep every second for the last 5 s
+; Priorities 0..255: 0 = silent, 1 = music; an SFX starts if no SFX plays or
+; its priority is >= the running one's (equal ones restart), else it is
+; dropped. While an SFX plays the music layer holds its position and
+; continues where it stopped when the SFX ends.
+PRIO_MUSIC      equ 1
+PRIO_HORN       equ 30
+PRIO_BOARD      equ 40
+PRIO_WARN       equ 50
+PRIO_PAY        equ 60
+PRIO_THUD       equ 80
+PRIO_CRASH      equ 100
+PRIO_BAIL       equ 120
+; Sound layer (snd_sfx, snd_mus): next note, current divisor (0 = rest),
+; ticks left of the note, sweep per tick (signed, added to the divisor),
+; priority. L_LEFT / L_SWP are loaded as one word.
+L_PTR           equ 0
+L_DIV           equ 2
+L_LEFT          equ 4
+L_SWP           equ 5
+L_PRIO          equ 6
+L_SIZE          equ 8
+
 ; Scancodes (set 1)
 SC_ESC          equ 01h
 SC_I            equ 17h
+SC_P            equ 19h
 SC_F            equ 21h
+SC_H            equ 23h
+SC_M            equ 32h
 SC_CTRL         equ 1Dh                 ; left/right (E0 1D)
 SC_SPACE        equ 39h
 SC_HOME         equ 47h                 ; numpad 7: up-left
@@ -322,6 +357,8 @@ start:
         call draw_minimap
 
         call install_handlers
+        mov  si, snd_jingle             ; start of the shift (music layer)
+        call snd_play
 
         mov  ax, [tick_lo]
         mov  [sim_tick], ax
@@ -352,12 +389,15 @@ frame_start:                            ; (hook for the emulator test)
         mov  [frame_tick], ax
 
         call handle_toggles
+        cmp  byte [paused], 0
+        jne  .frozen                    ; pause: no simulation, still drawn
         call simulate                   ; taxi physics + traffic steps
         call game_update
         call update_camera
         call assign_waiting
         call ai_frame                   ; spawn / despawn, sprite list
 
+.frozen:
         call read_timer
         mov  [t0_tick], ax
         mov  [t0_count], bx
@@ -397,6 +437,7 @@ frame_start:                            ; (hook for the emulator test)
         int  21h
 
 mem_error:
+        call spk_off                    ; (nothing of ours plays yet; be safe)
         mov  dx, msg_mem_error
         mov  ah, 09h
         int  21h
@@ -437,6 +478,18 @@ install_handlers:
         ret
 
 shutdown:
+        ; speaker off for good (the ISR stays silent), channel 2 back to the
+        ; BIOS beep setup (mode 3, 896 Hz) with the gate closed
+        call snd_stop
+        cli
+        mov  al, 0B6h
+        out  43h, al
+        mov  ax, SND_BIOS_DIV
+        out  42h, al
+        mov  al, ah
+        out  42h, al
+        sti
+
         ; PIT channel 0 back to 18.2 Hz (BIOS default: mode 3, divisor 0)
         cli
         mov  al, 36h
@@ -487,7 +540,9 @@ isr_timer:
         push ax
         add  word [cs:tick_lo], 1
         adc  word [cs:tick_hi], 0
-        add  word [cs:pit_accum], PIT_DIVISOR
+        cmp  byte [cs:snd_on], 0        ; a sound plays (or must stop)?
+        jne  .sound
+.chain: add  word [cs:pit_accum], PIT_DIVISOR
         jc   .chain_bios                ; chain to BIOS every ~54.9 ms
         mov  al, 20h                    ; not chaining -> send EOI ourselves
         out  20h, al
@@ -496,6 +551,74 @@ isr_timer:
 .chain_bios:
         pop  ax
         jmp  far [cs:old_int08]         ; BIOS sends EOI and IRET
+.sound: call snd_tick
+        jmp  .chain
+
+; One tick of the sound engine (from the timer ISR, any DS; AX is saved by
+; the ISR). The SFX layer plays if active, else the music layer; a layer
+; loads its next note when the current one is used up, otherwise it adds
+; its sweep to the divisor. PIT channel 2 is written only when the divisor
+; changes, port 61h only when the speaker switches on or off.
+snd_tick:
+        push bx
+        mov  bx, snd_sfx
+        cmp  word [cs:bx + L_PTR], 0
+        jne  .step
+.mus:   mov  bx, snd_mus
+        cmp  word [cs:bx + L_PTR], 0
+        je   .idle
+.step:  cmp  byte [cs:bx + L_LEFT], 0
+        je   .load
+        dec  byte [cs:bx + L_LEFT]
+        mov  al, [cs:bx + L_SWP]
+        cbw
+        add  ax, [cs:bx + L_DIV]
+        mov  [cs:bx + L_DIV], ax
+        jmp  .set
+.load:  push si
+        mov  si, [cs:bx + L_PTR]
+        mov  ax, [cs:si + 2]            ; AL = ticks (0 = end), AH = sweep
+        test al, al
+        jz   .end
+        dec  al
+        mov  [cs:bx + L_LEFT], ax       ; (L_LEFT, L_SWP)
+        mov  ax, [cs:si]
+        mov  [cs:bx + L_DIV], ax
+        add  si, 4
+        mov  [cs:bx + L_PTR], si
+        pop  si
+        jmp  .set
+.end:   pop  si
+        mov  word [cs:bx + L_PTR], 0
+        cmp  bx, snd_sfx
+        je   .mus                       ; SFX over: the music goes on
+.idle:  mov  byte [cs:snd_on], 0        ; all done: speaker off
+        xor  ax, ax
+.set:   mov  bx, [cs:snd_cur]           ; AX = divisor to sound (0 = none)
+        cmp  ax, bx
+        je   .r
+        mov  [cs:snd_cur], ax
+        test ax, ax
+        jz   .off
+        push ax
+        mov  al, 0B6h                   ; channel 2, lo/hi byte, mode 3
+        out  43h, al
+        pop  ax
+        out  42h, al
+        mov  al, ah
+        out  42h, al
+        test bx, bx
+        jnz  .r                         ; speaker already on
+        in   al, 61h
+        or   al, 3                      ; gate channel 2 + speaker data
+        out  61h, al
+.r:     pop  bx
+        ret
+.off:   in   al, 61h
+        and  al, 0FCh
+        out  61h, al
+        pop  bx
+        ret
 
         ALIGN 2
 isr_keyboard:
@@ -617,6 +740,81 @@ wait_vsync:
         ret
 
 ; =============================================================================
+;  Sound (main program side; the ISR plays the layers, see snd_tick)
+; =============================================================================
+
+; SI = sound (db priority, 0, then notes). Priority 1 replaces the music;
+; an SFX replaces a running SFX of lower or equal priority, a higher one
+; keeps playing (the new one is dropped). Nothing while muted.
+; Preserves all registers.
+snd_play:
+        cmp  byte [snd_off], 0
+        jne  .r
+        push ax
+        push bx
+        mov  al, [si]
+        mov  bx, snd_sfx
+        cmp  al, PRIO_MUSIC
+        ja   .sfx
+        mov  bx, snd_mus
+.sfx:   pushf
+        cli
+        cmp  word [bx + L_PTR], 0
+        je   .take
+        cmp  al, [bx + L_PRIO]
+        jb   .drop
+.take:  mov  [bx + L_PRIO], al
+        lea  ax, [si + 2]
+        mov  [bx + L_PTR], ax
+        mov  byte [bx + L_LEFT], 0      ; first note on the next tick
+        mov  byte [snd_on], 1
+.drop:  popf
+        pop  bx
+        pop  ax
+.r:     ret
+
+; Stop both layers and switch the speaker off at once. Clobbers AX.
+snd_stop:
+        pushf
+        cli
+        xor  ax, ax
+        mov  [snd_sfx + L_PTR], ax
+        mov  [snd_mus + L_PTR], ax
+        mov  [snd_cur], ax
+        mov  [snd_on], al
+        call spk_off
+        popf
+        ret
+
+; Port 61h bits 0-1 off (timer 2 gate, speaker data). Clobbers AL.
+spk_off:
+        in   al, 61h
+        and  al, 0FCh
+        out  61h, al
+        ret
+
+; P toggled: pause (silence, "PAUSE" in the status line) or resume. The
+; simulation clocks restart at the current tick, so the paused time never
+; reaches physics, traffic, countdown or state timers (no catch-up).
+pause_changed:
+        cmp  byte [paused], 0
+        je   .resume
+        call snd_stop
+        mov  ax, [msg_ptr]
+        mov  [msg_saved], ax
+        mov  word [msg_ptr], msg_pause
+        mov  byte [msg_dirty], 1
+        ret
+.resume:
+        mov  ax, [msg_saved]
+        mov  [msg_ptr], ax
+        mov  byte [msg_dirty], 1
+        mov  ax, [tick_lo]
+        mov  [sim_tick], ax
+        mov  [g_last], ax
+        ret
+
+; =============================================================================
 ;  Input
 ; =============================================================================
 
@@ -638,7 +836,27 @@ handle_toggles:
         cmp  bl, [inv_mode]
         je   .i
         call invert_gfx
-.i:     ret
+.i:     mov  bl, [snd_off]
+        TOGGLE SC_M, snd_off            ; M: sound off / on
+        cmp  bl, [snd_off]
+        je   .m
+        cmp  byte [snd_off], 0
+        je   .m
+        call snd_stop                   ; muted: silent right now
+.m:     mov  bl, [paused]
+        TOGGLE SC_P, paused             ; P: pause / resume
+        cmp  bl, [paused]
+        je   .p
+        call pause_changed
+.p:     xor  al, al                     ; H: horn (not while paused)
+        xchg al, [key_hit + SC_H]
+        test al, al
+        jz   .h
+        cmp  byte [paused], 0
+        jne  .h
+        mov  si, snd_horn
+        call snd_play
+.h:     ret
 
 ; AL = 1 if any of the three keys is down
 %macro ANYKEY 3
@@ -2304,6 +2522,12 @@ update_hud:
         mov  si, str_off
 .m2:    call print_at
         ONOFF inv_mode, AT(22, HUD_COL + 14)
+        mov  dx, AT(0, HUD_COL + 17)
+        mov  si, str_on
+        cmp  byte [snd_off], 0
+        je   .m3
+        mov  si, str_off
+.m3:    call print_at
 .done:  ret
 
 ; =============================================================================
@@ -2585,6 +2809,11 @@ crash_fx:
         cmp  ax, HIT_LIGHT
         jb   .nd
         call emit_debris                ; (particles, also against AI cars)
+        mov  si, snd_thud               ; light: thud, heavy: crash noise
+        cmp  ax, HIT_HEAVY
+        jb   .snd
+        mov  si, snd_crash
+.snd:   call snd_play
 .nd:    cmp  ax, HIT_HEAVY
         jb   .cool
         mov  bx, [hit_px]               ; sparks centred on the impact point
@@ -2692,6 +2921,8 @@ penalty:
 ; runs off from the taxi's left side (door), then the search goes on.
 bail_out:
         call set_msg
+        mov  si, snd_bail               ; (outranks the crash of this frame)
+        call snd_play
         mov  byte [g_state], ST_BAIL_OUT
         mov  word [g_timer], BAIL_TICKS
         xor  ax, ax
@@ -2822,6 +3053,8 @@ game_update:
         mov  [tgt_y], dx
         mov  byte [g_state], ST_BOARDING
         mov  word [g_timer], BOARD_TICKS
+        mov  si, snd_board
+        call snd_play
         mov  si, msg_board
         jmp  set_msg
 
@@ -2856,8 +3089,13 @@ game_update:
         jb   .s2
         sub  ax, 120
         dec  word [time_left]
-        jnz  .sec
-        mov  si, msg_late
+        jz   .late
+        cmp  word [time_left], WARN_SECS
+        ja   .sec
+        mov  si, snd_warn               ; last seconds: beep every second
+        call snd_play
+        jmp  .sec
+.late:  mov  si, msg_late
         jmp  bail_out
 .s2:    mov  [sec_acc], ax
         mov  ax, [time_left]            ; tip = seconds left, halved per
@@ -2890,6 +3128,8 @@ game_update:
         mov  word [g_timer], DROP_TICKS
         mov  word [name_ptr], str_none
         mov  byte [name_dirty], 1
+        mov  si, snd_pay
+        call snd_play
         mov  si, msg_paid
         jmp  set_msg
 .r:     ret
@@ -4866,9 +5106,119 @@ msg_drive:      TEXT 'BITTE ZUM ZIEL!'
 msg_paid:       TEXT 'DANKE! BEZAHLT.'
 msg_angry:      TEXT "MIR REICHT'S! $0"
 msg_late:       TEXT 'ZU SP[T! $0, TSCH]SS'
+msg_pause:      TEXT 'PAUSE - P: WEITER'
 str_hit1        db 'AUA! PREIS -$', 0           ; + fare cut (light crash)
 str_hit2        db 'CRASH! -$', 0               ; + fare cut (heavy crash)
 str_hit2b       db ' BONUS/2', 0
+
+; --- Sounds: db priority, 0, then notes of 4 bytes (dw PIT divisor, db
+; ticks at 120 Hz, db sweep added to the divisor per tick), ended by a note
+; of 0 ticks. Divisor 0 = rest. Word aligned (the ISR reads words).
+%macro SOUND 2                          ; label, priority
+        ALIGN 2, db 0
+%1:     db %2, 0
+%endmacro
+%macro HZ_OK 1                          ; (the frequency the divisor really gives)
+  %if PIT_HZ / (PIT_HZ / (%1)) < SND_MIN_HZ || PIT_HZ / (PIT_HZ / (%1)) > SND_MAX_HZ
+    %error "sound: frequency outside the piezo range"
+  %endif
+%endmacro
+%macro TONE 2                           ; Hz, ticks
+        HZ_OK %1
+        dw PIT_HZ / (%1)
+        db %2, 0
+%endmacro
+%macro SWEEP 3                          ; from Hz, to Hz, ticks (linear divisor)
+        HZ_OK %1
+        HZ_OK %2
+  %assign %%d (PIT_HZ / (%2) - PIT_HZ / (%1)) // ((%3) - 1)
+  %if (%3) < 2 || %%d < -128 || %%d > 127
+    %error "sound: sweep too steep"
+  %endif
+        dw PIT_HZ / (%1)
+        db %3, %%d
+%endmacro
+%macro REST 1                           ; ticks
+        dw 0
+        db %1, 0
+%endmacro
+%macro SND_END 0
+        dw 0, 0
+%endmacro
+
+; Shift start (music layer): C E G E G C', under 0.9 s
+        SOUND snd_jingle, PRIO_MUSIC
+        TONE 523, 10
+        REST 2
+        TONE 659, 10
+        REST 2
+        TONE 784, 10
+        REST 2
+        TONE 659, 10
+        REST 2
+        TONE 784, 22
+        REST 4
+        TONE 1047, 30
+        SND_END
+; Horn (H): two honks, a fast 1-tick alternation of two tones (chord-like)
+        SOUND snd_horn, PRIO_HORN
+%rep 7
+        TONE 466, 1
+        TONE 587, 1
+%endrep
+        REST 6
+%rep 9
+        TONE 466, 1
+        TONE 587, 1
+%endrep
+        SND_END
+; Passenger gets in: ding-dong
+        SOUND snd_board, PRIO_BOARD
+        TONE 1319, 9
+        TONE 988, 18
+        SND_END
+; Last seconds of the countdown: short high beep
+        SOUND snd_warn, PRIO_WARN
+        TONE 1760, 6
+        SND_END
+; Payout: rising arpeggio G B D G'
+        SOUND snd_pay, PRIO_PAY
+        TONE 784, 5
+        REST 1
+        TONE 988, 5
+        REST 1
+        TONE 1175, 5
+        REST 1
+        TONE 1568, 18
+        SND_END
+; Light crash: short low thud, falling in steps (a byte sweep is too
+; shallow down here)
+        SOUND snd_thud, PRIO_THUD
+        TONE 440, 2
+        TONE 370, 2
+        TONE 310, 3
+        SND_END
+; Heavy crash: rattling noise (high and low tones alternating every tick,
+; both falling), then a low rumble
+        SOUND snd_crash, PRIO_CRASH
+%assign k 0
+%rep 12
+        TONE 1800 - k * 100, 1
+        TONE 520 - k * 15, 1
+%assign k k + 1
+%endrep
+        SWEEP 400, 300, 12
+        SND_END
+; Bail-out: sad descending "wah wah wah waaah"
+        SOUND snd_bail, PRIO_BAIL
+        TONE 622, 18
+        REST 3
+        TONE 587, 18
+        REST 3
+        TONE 554, 18
+        REST 3
+        SWEEP 523, 440, 48
+        SND_END
 
 ; Traffic
 dirbit          db 2, 4, 8, 1           ; direction E, S, W, N -> attribute bit
@@ -4895,10 +5245,11 @@ str_cap         db '15 ', 0
 str_off         db 'aus', 0
 str_on          db 'an ', 0
 
-; Right panel: rows 0-11 game, 12-20 minimap (drawn by draw_minimap),
-; 21-22 measurement and modes; rows 23-24 below the viewport: keys, hints
+; Right panel: rows 0-11 game (row 0 also the sound mode), 12-20 minimap
+; (drawn by draw_minimap), 21-22 measurement and modes; rows 23-24 below the viewport: keys, hints
 static_text:
         db 0,  HUD_COL, 'TAXI RACER', 0
+        db 0,  HUD_COL + 13, 'Ton', 0
         db 1,  HUD_COL, 'Konto  $', 0
         db 2,  HUD_COL, 'Preis  $', 0
         db 3,  HUD_COL, 'Bonus  $', 0
@@ -4910,7 +5261,7 @@ static_text:
         db 21, HUD_COL + 17, 'ms', 0
         db 22, HUD_COL, 'Limit', 0
         db 22, HUD_COL + 10, 'Inv', 0
-        db 23, 2,  'Pfeile Fahren  Strg/Leer Drift  I Invers  F FPS-Limit  ESC Ende', 0
+        db 23, 2,  'Pfeile Fahren  Strg Drift  H Hupe  M Ton  P Pause  I Invers  F Limit  ESC Ende', 0
         db 24, 2,  'Gast winkt: daneben anhalten. Ziel: im Rahmen halten. Crashs kosten.', 0
         db 0FFh
 
@@ -5020,6 +5371,14 @@ arrow_dir       resb 1                  ; 0..15, 0 = east, clockwise
 arrow_shown     resb 1
 name_dirty      resb 1
 msg_dirty       resb 1
+        ALIGNB 2
+snd_sfx         resb L_SIZE             ; sound layers (see L_*)
+snd_mus         resb L_SIZE
+snd_cur         resw 1                  ; divisor on the speaker (0 = off)
+msg_saved       resw 1                  ; status line under "PAUSE"
+snd_on          resb 1                  ; ISR: a layer plays or the speaker is on
+snd_off         resb 1                  ; M: muted
+paused          resb 1                  ; P: simulation frozen
         ALIGNB 2
 lfsr            resw 1
 g_slot          resw 1                  ; spot of the passenger getting in
