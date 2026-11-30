@@ -116,22 +116,22 @@ The city lives: AI cars drive along the lanes, pedestrians walk on the sidewalks
 
 PC speaker / piezo through PIT channel 2, played entirely by the 120 Hz timer ISR (`snd_tick`), so the main loop only posts requests (`snd_play`, a few instructions under `CLI`).
 
-- **Sound data:** each sound is a table in `src/taxi.asm`: a priority byte, then notes of 4 bytes (PIT divisor, duration in ticks of 1/120 s, a zero pad byte), divisor 0 = rest, 0 ticks = end. Only plain steady tones and rests: the `TONE` and `REST` macros refuse (at assembly time) frequencies outside 2,000–4,000 Hz (a piezo resonates around 2–4 kHz and is quiet lower down; this deliberately exceeds the old 300–2,000 Hz guideline because the device's piezo was inaudible there; earlier sweeps, rattles and low tones were inaudible on the device), notes shorter than 6 ticks (50 ms) and rests shorter than 4 ticks.
+- **Sound data:** each sound is a table in `src/taxi.asm`: a priority byte, then notes of 4 bytes (PIT divisor, duration in ticks of 1/120 s, a zero pad byte), divisor 0 = rest, 0 ticks = end. Only plain steady tones and rests: the `TONE` and `REST` macros refuse (at assembly time) frequencies outside 3,200–4,500 Hz (the only range clearly audible on the real device's piezo, measured with `SYNTH.COM`; the band is about half an octave, so the sounds differ mainly in rhythm and length), notes shorter than 6 ticks (50 ms) and rests shorter than 4 ticks.
 - **Two layers:** an SFX layer and a music layer. Priority 1 is music, 2–255 are SFX (0 = nothing). A new SFX starts if no SFX plays or its priority is at least the running one's (equal ones restart, e.g. the horn); a lower one is dropped, not queued. While an SFX plays the music layer holds its position; when the SFX ends, the music continues exactly where it stopped.
 - **ISR:** a layer loads its next note when the current one is used up, PIT channel 2 (`43h` = `B6h`, mode 3, then `42h` low / high byte) is written only when the divisor changes, port `61h` bits 0–1 only when the speaker switches on or off. When nothing plays the ISR costs one compare (11 instead of 9 instructions per tick); while a sound plays about 30–60 instructions per tick (median 47 in the emulator test), i.e. about 300 extra instructions per 15 FPS frame (~1 % of its budget), and only while something plays.
 - **Port 61h safely off:** muting (M) and pausing (P) stop both layers and clear bits 0–1 at once; on ESC `shutdown` does the same before restoring the vectors and leaves channel 2 in the BIOS beep setup (mode 3, divisor `0533h`, gate closed); the out-of-memory exit clears the bits too.
 
 | Sound | Priority | Event | Notes |
 | --- | --- | --- | --- |
-| Start jingle | 1 (music) | game start | 2094, 2638, 3136, 2638, 3520 Hz (8/8/8/8/24 ticks, 4-tick rests), 0.6 s, once |
-| Horn | 30 | key H | two beeps, 2400 Hz, 18 ticks each, 6-tick rest |
-| Boarding | 40 | a passenger starts getting in | 3200 Hz 8 ticks, rest 4, 2400 Hz 12 ticks (high-low) |
-| Countdown beep | 50 | every second of the last 5 s of a ride | 3600 Hz, 6 ticks |
-| Payout | 60 | paid at the destination | three rising beeps 2100 / 2600 / 3400 Hz (7 / 7 / 14 ticks, 4-tick rests) |
-| Light crash | 80 | light impact (≥ 300h), any state | one beep, 2800 Hz, 8 ticks |
-| Heavy crash | 100 | heavy impact (≥ 800h), any state | one long beep, 2400 Hz, 36 ticks |
-| Bail-out | 120 | passenger leaves unpaid (patience 0 or time up) | two long falling beeps 2800 Hz 24 ticks, rest 4, 2100 Hz 36 ticks; outranks the crash that caused it |
-| Shift end | 1 (music) | complete shift | 3136, 2638, 2094 Hz (8 ticks each, 4-tick rests), 3520 Hz 30 ticks |
+| Start jingle | 1 (music) | game start | 3300, 3600, 3900, 3600, 4400 Hz (8/8/8/8/24 ticks, 4-tick rests), 0.6 s, once |
+| Horn | 30 | key H | two beeps, 3500 Hz, 18 ticks each, 6-tick rest |
+| Boarding | 40 | a passenger starts getting in | 4200 Hz 8 ticks, rest 4, 3500 Hz 12 ticks (high-low) |
+| Countdown beep | 50 | every second of the last 5 s of a ride | 4400 Hz, 6 ticks |
+| Payout | 60 | paid at the destination | three rising beeps 3300 / 3800 / 4400 Hz (7 / 7 / 14 ticks, 4-tick rests) |
+| Light crash | 80 | light impact (≥ 300h), any state | one beep, 4000 Hz, 8 ticks |
+| Heavy crash | 100 | heavy impact (≥ 800h), any state | one long beep, 3400 Hz, 36 ticks |
+| Bail-out | 120 | passenger leaves unpaid (patience 0 or time up) | two long falling beeps 4000 Hz 24 ticks, rest 4, 3300 Hz 36 ticks; outranks the crash that caused it |
+| Shift end | 1 (music) | complete shift | 3900, 3600, 3300 Hz (8 ticks each, 4-tick rests), 4400 Hz 30 ticks |
 
 No engine sound: a permanent hum on the piezo would be more annoying than helpful, and the speed is visible anyway.
 
@@ -180,6 +180,15 @@ python3 tools/emutest.py              # exit code 0 = all checks passed (~20 s)
 python3 tools/emutest.py --shots DIR  # also save PNG screenshots
 python3 tools/emutest.py --long       # endurance run
 ```
+
+## Speaker test synthesizer
+
+`SYNTH.COM` (`src/synth.asm`, text mode, standalone) tests which tones the PC speaker / piezo reproduces well. It is on all floppy images and VM disks the build creates.
+
+- Piano: Y S X D C V G B H N J M (lower octave) and Q 2 W 3 E R 5 T 6 Z 7 U I (QWERTZ), one key at a time; F1 / F2 octave
+- Left / right: frequency (40-10,000 Hz), up / down: step size, Space: tone on / off
+- F3 effect (steady, vibrato, pulse, two-tone, arpeggio, sweep up / down, noise), F4 speed (1, 2, 4 ... 32 ticks of 1/120 s), F5 length (hold, 25-800 ms)
+- F7: scan 200-6000 Hz in 50 Hz steps; Enter stores the current tone (up to 16), Backspace drops the last one, F8 plays the list, F9 writes it to `TONES.TXT` in the current directory; Esc quits
 
 ## Hardware audit
 

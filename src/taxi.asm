@@ -29,7 +29,7 @@
 ;  - HUD minimap of the road network with blinking taxi / destination marker
 ;  - Sound: PC speaker (PIT channel 2) driven from the 120 Hz ISR, an SFX
 ;    layer with priorities over a music layer (priority 1), note tables
-;    (divisor, ticks) of 2000..4000 Hz; M mutes, P pauses
+;    (divisor, ticks) of 3200..4500 Hz; M mutes, P pauses
 ;  - Title screen (packed 1-bpp picture unpacked straight into VRAM) with the
 ;    highscore list; a shift lasts SHIFT_SECS of game time (clock in the HUD),
 ;    then an evaluation screen and, for a top-10 result, name entry; the list
@@ -236,11 +236,11 @@ MM_H            equ 64
 %endif
 
 ; Sound (PIT channel 2 -> PC speaker / piezo). The piezo of the device
-; is quiet at low pitch: only plain steady tones of 2000..4000 Hz, at least
+; is quiet at low pitch: only plain steady tones of 3200..4500 Hz, at least
 ; 6 ticks long, with rests of at least 4 ticks; the macros refuse anything else.
 PIT_HZ          equ 1193182
-SND_MIN_HZ      equ 2000
-SND_MAX_HZ      equ 4000
+SND_MIN_HZ      equ 3200
+SND_MAX_HZ      equ 4500
 SND_BIOS_DIV    equ 0533h               ; BIOS beep divisor (896 Hz), left at exit
 WARN_SECS       equ 5                   ; beep every second for the last 5 s
 ; Priorities 0..255: 0 = silent, 1 = music; an SFX starts if no SFX plays or
@@ -6130,64 +6130,64 @@ str_hit2b       db ' BONUS/2', 0
 
 ; Shift start (music layer): five-note motif
         SOUND snd_jingle, PRIO_MUSIC
-        TONE 2094, 8
+        TONE 3300, 8
         REST 4
-        TONE 2638, 8
+        TONE 3600, 8
         REST 4
-        TONE 3136, 8
+        TONE 3900, 8
         REST 4
-        TONE 2638, 8
+        TONE 3600, 8
         REST 4
-        TONE 3520, 24
+        TONE 4400, 24
         SND_END
 ; Horn (H): two beeps
         SOUND snd_horn, PRIO_HORN
-        TONE 2400, 18
+        TONE 3500, 18
         REST 6
-        TONE 2400, 18
+        TONE 3500, 18
         SND_END
 ; Passenger gets in: two beeps, high-low
         SOUND snd_board, PRIO_BOARD
-        TONE 3200, 8
+        TONE 4200, 8
         REST 4
-        TONE 2400, 12
+        TONE 3500, 12
         SND_END
 ; Last seconds of the countdown: short beep
         SOUND snd_warn, PRIO_WARN
-        TONE 3600, 6
+        TONE 4400, 6
         SND_END
 ; Payout: three rising beeps
         SOUND snd_pay, PRIO_PAY
-        TONE 2100, 7
+        TONE 3300, 7
         REST 4
-        TONE 2600, 7
+        TONE 3800, 7
         REST 4
-        TONE 3400, 14
+        TONE 4400, 14
         SND_END
 ; Light crash: one short beep
         SOUND snd_thud, PRIO_THUD
-        TONE 2800, 8
+        TONE 4000, 8
         SND_END
 ; Heavy crash: one long beep
         SOUND snd_crash, PRIO_CRASH
-        TONE 2400, 36
+        TONE 3400, 36
         SND_END
 ; Bail-out: two long falling beeps
         SOUND snd_bail, PRIO_BAIL
-        TONE 2800, 24
+        TONE 4000, 24
         REST 4
-        TONE 2100, 36
+        TONE 3300, 36
         SND_END
 
 ; End of a complete shift (music layer): short fanfare
         SOUND snd_end, PRIO_MUSIC
-        TONE 3136, 8
+        TONE 3900, 8
         REST 4
-        TONE 2638, 8
+        TONE 3600, 8
         REST 4
-        TONE 2094, 8
+        TONE 3300, 8
         REST 4
-        TONE 3520, 30
+        TONE 4400, 30
         SND_END
 
 ; Traffic

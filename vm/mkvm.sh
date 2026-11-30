@@ -36,7 +36,7 @@ printf '@ECHO OFF\r\nPROMPT $P$G\r\nPATH C:\\DOS;C:\\\r\nECHO.\r\nECHO TAXI RACE
 
 mcopy -o -i "$C" "$TMP/CONFIG.SYS" ::CONFIG.SYS
 mcopy -o -i "$C" "$TMP/AUTOEXEC.BAT" ::AUTOEXEC.BAT
-mcopy -o -i "$C" build/TAXI.COM ::TAXI.COM
+mcopy -o -i "$C" build/TAXI.COM build/SYNTH.COM ::
 fi
 
 cat > "$VMDIR/86box.cfg" <<CFG

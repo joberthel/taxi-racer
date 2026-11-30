@@ -16,7 +16,7 @@ BOOT=vendor/dos622/dos622_boot.img
 OUT=build/boot360.img
 C="$VHD@@8704"
 [ -f "$VHD" ] && [ -f "$BOOT" ] || { echo "vendor/dos622 incomplete - no bootable floppy"; exit 0; }
-[ -f build/TAXI.COM ] || { echo "build/TAXI.COM missing" >&2; exit 1; }
+[ -f build/TAXI.COM ] && [ -f build/SYNTH.COM ] || { echo "build/TAXI.COM or SYNTH.COM missing" >&2; exit 1; }
 
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
@@ -45,7 +45,7 @@ mcopy -i "$OUT" "$TMP/COMMAND.COM" ::
 
 printf 'FILES=8\r\nBUFFERS=2\r\nSTACKS=0,0\r\nSHELL=A:\\COMMAND.COM A:\\ /P /E:128\r\n' > "$TMP/CONFIG.SYS"
 printf '@ECHO OFF\r\nPROMPT $P$G\r\nPATH A:\\\r\nECHO.\r\nECHO TAXI RACER - Willkommen zur Schicht! Das Spiel startet...\r\nECHO.\r\nTAXI\r\n' > "$TMP/AUTOEXEC.BAT"
-mcopy -i "$OUT" "$TMP/CONFIG.SYS" "$TMP/AUTOEXEC.BAT" build/TAXI.COM ::
+mcopy -i "$OUT" "$TMP/CONFIG.SYS" "$TMP/AUTOEXEC.BAT" build/TAXI.COM build/SYNTH.COM ::
 
 echo "$OUT created:"
 mdir -a -i "$OUT" ::
