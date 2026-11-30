@@ -1170,7 +1170,7 @@ def big_block():
     return block_rows(p, 8, 8, feats)
 
 
-# Landmarks (lot coordinates); VS-3 can use these as named destinations.
+# Landmarks (lot coordinates); used as named destinations.
 LANDMARKS = {}
 
 

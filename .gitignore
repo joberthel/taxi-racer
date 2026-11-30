@@ -1,3 +1,5 @@
 build/
 vendor/
+.venv/
 __pycache__/
+.DS_Store
