@@ -22,7 +22,7 @@ game event (boarding, payout, light / heavy crash, bail-out, countdown
 beeps, horn, start jingle), the priority rules (higher cuts in, lower is
 dropped, equal restarts, music resumes after an SFX), mute (silent at once,
 no speaker writes while muted), pause (state frozen, silent, no catch-up
-after resuming), the 300..2000 Hz range of every divisor and the speaker /
+after resuming), the 2000..4000 Hz range of every divisor and the speaker /
 PIT channel 2 state after ESC. The timer ISR's instructions per tick are
 reported.
 
@@ -603,9 +603,8 @@ class Machine:
         a = PSP * 16 + self.sym[name]
         mem, out, i = self.mu.mem_read(a, 1024), [], 2
         while mem[i + 2]:
-            div, t, sw = int.from_bytes(mem[i:i + 2], "little"), mem[i + 2], mem[i + 3]
-            sw -= 256 if sw > 127 else 0
-            out += [(div + k * sw) & 0xFFFF for k in range(t)]
+            div, t = int.from_bytes(mem[i:i + 2], "little"), mem[i + 2]
+            out += [div] * t
             i += 4
         return mem[0], out
 
@@ -1009,8 +1008,10 @@ def exit_sound_ok(m):
 
 
 def freqs_ok(m):
-    """All divisors written to channel 2 sound within 300..2000 Hz."""
-    return all(300 <= PIT_HZ / d <= 2000 for d in m.divisors())
+    """All divisors written to channel 2 sound within 2000..4000 Hz (except
+    the BIOS beep divisor 0533h, restored at exit with the gate closed)."""
+    bios = m.sym["SND_BIOS_DIV"]
+    return all(2000 <= PIT_HZ / d <= 4000 for d in m.divisors() if d != bios)
 
 
 def game_state(m):
@@ -1599,7 +1600,7 @@ def traffic_scenario(code, sym, data, shots):
     if len(marks) < 2 or blink != {0, 1} or mm_bad:
         fails.append(f"minimap: taxi marker at {marks}, blink {blink}, {mm_bad} bad checks")
     if not freqs_ok(m):
-        fails.append("frequency outside 300..2000 Hz")
+        fails.append("frequency outside 2000..4000 Hz")
     busy = sorted(m.busy)
     if busy:
         print(f"  work per frame (instructions, +-{TICK_INSNS // 10}): median "
@@ -1610,7 +1611,7 @@ def traffic_scenario(code, sym, data, shots):
 
 
 def sound_scenario(code, sym, data):
-    """PC speaker: the sound tables (300..2000 Hz), the start jingle on the
+    """PC speaker: the sound tables (2000..4000 Hz), the start jingle on the
     music layer interrupted by the horn and resumed where it stopped; a
     higher priority SFX cuts into a lower one, a lower one is dropped while
     a higher one plays, an equal one restarts; M silences at once, nothing
@@ -1628,8 +1629,8 @@ def sound_scenario(code, sym, data):
         f = [PIT_HZ / d for d in seq if d]
         print(f"  {n[4:]:7s} priority {prio:3d}, {len(seq):3d} ticks, "
               f"{min(f):4.0f}..{max(f):4.0f} Hz")
-        if not all(300 <= v <= 2000 for v in f):
-            fails.append(f"{n}: frequency outside 300..2000 Hz")
+        if not all(2000 <= v <= 4000 for v in f):
+            fails.append(f"{n}: frequency outside 2000..4000 Hz")
     if snd["snd_jingle"][0] != 1 or len({p for p, _ in snd.values()}) != len(snd):
         fails.append("priorities: music must be 1, SFX distinct")
     J, H = snd["snd_jingle"][1], snd["snd_horn"][1]
@@ -1750,7 +1751,7 @@ def sound_scenario(code, sym, data):
     if not playing or not off_at_once or not left or not exit_sound_ok(m):
         fails.append("exit: speaker / PIT channel 2 not left sane")
     if not freqs_ok(m):
-        fails.append("frequency outside 300..2000 Hz")
+        fails.append("frequency outside 2000..4000 Hz")
     if c.worst:
         fails.append("viewport mismatch")
 
@@ -1921,7 +1922,7 @@ def scenario(code, sym, data, cmdline, shots, name):
     if not exit_sound_ok(m):
         fails.append(f"speaker / PIT channel 2 not left sane at exit {m.snd_log[-4:]}")
     if not freqs_ok(m):
-        fails.append("frequency outside 300..2000 Hz")
+        fails.append("frequency outside 2000..4000 Hz")
     if c.bad:
         fails.append(f"traffic rules violated: {c.bad}")
     busy = sorted(m.busy)

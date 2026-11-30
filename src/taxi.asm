@@ -29,7 +29,7 @@
 ;  - HUD minimap of the road network with blinking taxi / destination marker
 ;  - Sound: PC speaker (PIT channel 2) driven from the 120 Hz ISR, an SFX
 ;    layer with priorities over a music layer (priority 1), note tables
-;    (divisor, ticks, sweep) of 300..2000 Hz; M mutes, P pauses
+;    (divisor, ticks) of 2000..4000 Hz; M mutes, P pauses
 ;  - Title screen (packed 1-bpp picture unpacked straight into VRAM) with the
 ;    highscore list; a shift lasts SHIFT_SECS of game time (clock in the HUD),
 ;    then an evaluation screen and, for a top-10 result, name entry; the list
@@ -236,10 +236,11 @@ MM_H            equ 64
 %endif
 
 ; Sound (PIT channel 2 -> PC speaker / piezo). The piezo of the device
-; reproduces about 300..2000 Hz; the note macros refuse anything outside.
+; is quiet at low pitch: only plain steady tones of 2000..4000 Hz, at least
+; 6 ticks long, with rests of at least 4 ticks; the macros refuse anything else.
 PIT_HZ          equ 1193182
-SND_MIN_HZ      equ 300
-SND_MAX_HZ      equ 2000
+SND_MIN_HZ      equ 2000
+SND_MAX_HZ      equ 4000
 SND_BIOS_DIV    equ 0533h               ; BIOS beep divisor (896 Hz), left at exit
 WARN_SECS       equ 5                   ; beep every second for the last 5 s
 ; Priorities 0..255: 0 = silent, 1 = music; an SFX starts if no SFX plays or
@@ -255,12 +256,10 @@ PRIO_THUD       equ 80
 PRIO_CRASH      equ 100
 PRIO_BAIL       equ 120
 ; Sound layer (snd_sfx, snd_mus): next note, current divisor (0 = rest),
-; ticks left of the note, sweep per tick (signed, added to the divisor),
-; priority. L_LEFT / L_SWP are loaded as one word.
+; ticks left of the note, priority.
 L_PTR           equ 0
 L_DIV           equ 2
 L_LEFT          equ 4
-L_SWP           equ 5
 L_PRIO          equ 6
 L_SIZE          equ 8
 
@@ -798,8 +797,7 @@ isr_timer:
 
 ; One tick of the sound engine (from the timer ISR, any DS; AX is saved by
 ; the ISR). The SFX layer plays if active, else the music layer; a layer
-; loads its next note when the current one is used up, otherwise it adds
-; its sweep to the divisor. PIT channel 2 is written only when the divisor
+; loads its next note when the current one is used up. PIT channel 2 is written only when the divisor
 ; changes, port 61h only when the speaker switches on or off.
 snd_tick:
         push bx
@@ -812,18 +810,15 @@ snd_tick:
 .step:  cmp  byte [cs:bx + L_LEFT], 0
         je   .load
         dec  byte [cs:bx + L_LEFT]
-        mov  al, [cs:bx + L_SWP]
-        cbw
-        add  ax, [cs:bx + L_DIV]
-        mov  [cs:bx + L_DIV], ax
+        mov  ax, [cs:bx + L_DIV]
         jmp  .set
 .load:  push si
         mov  si, [cs:bx + L_PTR]
-        mov  ax, [cs:si + 2]            ; AL = ticks (0 = end), AH = sweep
+        mov  al, [cs:si + 2]            ; ticks (0 = end)
         test al, al
         jz   .end
         dec  al
-        mov  [cs:bx + L_LEFT], ax       ; (L_LEFT, L_SWP)
+        mov  [cs:bx + L_LEFT], al
         mov  ax, [cs:si]
         mov  [cs:bx + L_DIV], ax
         add  si, 4
@@ -6074,33 +6069,27 @@ str_hit2        db 'CRASH! -$', 0               ; + fare cut (heavy crash)
 str_hit2b       db ' BONUS/2', 0
 
 ; --- Sounds: db priority, 0, then notes of 4 bytes (dw PIT divisor, db
-; ticks at 120 Hz, db sweep added to the divisor per tick), ended by a note
-; of 0 ticks. Divisor 0 = rest. Word aligned (the ISR reads words).
+; ticks at 120 Hz, db 0), ended by a note of 0 ticks. Divisor 0 = rest.
+; Word aligned (the ISR reads words). Only steady tones (>= 6 ticks) and
+; rests (>= 4 ticks): the piezo does not reproduce anything fancier.
 %macro SOUND 2                          ; label, priority
         ALIGN 2, db 0
 %1:     db %2, 0
 %endmacro
-%macro HZ_OK 1                          ; (the frequency the divisor really gives)
+%macro TONE 2                           ; Hz, ticks
   %if PIT_HZ / (PIT_HZ / (%1)) < SND_MIN_HZ || PIT_HZ / (PIT_HZ / (%1)) > SND_MAX_HZ
     %error "sound: frequency outside the piezo range"
   %endif
-%endmacro
-%macro TONE 2                           ; Hz, ticks
-        HZ_OK %1
+  %if (%2) < 6
+    %error "sound: note shorter than 6 ticks"
+  %endif
         dw PIT_HZ / (%1)
         db %2, 0
 %endmacro
-%macro SWEEP 3                          ; from Hz, to Hz, ticks (linear divisor)
-        HZ_OK %1
-        HZ_OK %2
-  %assign %%d (PIT_HZ / (%2) - PIT_HZ / (%1)) // ((%3) - 1)
-  %if (%3) < 2 || %%d < -128 || %%d > 127
-    %error "sound: sweep too steep"
-  %endif
-        dw PIT_HZ / (%1)
-        db %3, %%d
-%endmacro
 %macro REST 1                           ; ticks
+  %if (%1) < 4
+    %error "sound: rest shorter than 4 ticks"
+  %endif
         dw 0
         db %1, 0
 %endmacro
@@ -6108,92 +6097,66 @@ str_hit2b       db ' BONUS/2', 0
         dw 0, 0
 %endmacro
 
-; Shift start (music layer): C E G E G C', under 0.9 s
+; Shift start (music layer): five-note motif
         SOUND snd_jingle, PRIO_MUSIC
-        TONE 523, 10
-        REST 2
-        TONE 659, 10
-        REST 2
-        TONE 784, 10
-        REST 2
-        TONE 659, 10
-        REST 2
-        TONE 784, 22
+        TONE 2094, 8
         REST 4
-        TONE 1047, 30
+        TONE 2638, 8
+        REST 4
+        TONE 3136, 8
+        REST 4
+        TONE 2638, 8
+        REST 4
+        TONE 3520, 24
         SND_END
-; Horn (H): two honks, a fast 1-tick alternation of two tones (chord-like)
+; Horn (H): two beeps
         SOUND snd_horn, PRIO_HORN
-%rep 7
-        TONE 466, 1
-        TONE 587, 1
-%endrep
+        TONE 2400, 18
         REST 6
-%rep 9
-        TONE 466, 1
-        TONE 587, 1
-%endrep
+        TONE 2400, 18
         SND_END
-; Passenger gets in: ding-dong
+; Passenger gets in: two beeps, high-low
         SOUND snd_board, PRIO_BOARD
-        TONE 1319, 9
-        TONE 988, 18
+        TONE 3200, 8
+        REST 4
+        TONE 2400, 12
         SND_END
-; Last seconds of the countdown: short high beep
+; Last seconds of the countdown: short beep
         SOUND snd_warn, PRIO_WARN
-        TONE 1760, 6
+        TONE 3600, 6
         SND_END
-; Payout: rising arpeggio G B D G'
+; Payout: three rising beeps
         SOUND snd_pay, PRIO_PAY
-        TONE 784, 5
-        REST 1
-        TONE 988, 5
-        REST 1
-        TONE 1175, 5
-        REST 1
-        TONE 1568, 18
+        TONE 2100, 7
+        REST 4
+        TONE 2600, 7
+        REST 4
+        TONE 3400, 14
         SND_END
-; Light crash: short low thud, falling in steps (a byte sweep is too
-; shallow down here)
+; Light crash: one short beep
         SOUND snd_thud, PRIO_THUD
-        TONE 440, 2
-        TONE 370, 2
-        TONE 310, 3
+        TONE 2800, 8
         SND_END
-; Heavy crash: rattling noise (high and low tones alternating every tick,
-; both falling), then a low rumble
+; Heavy crash: one long beep
         SOUND snd_crash, PRIO_CRASH
-%assign k 0
-%rep 12
-        TONE 1800 - k * 100, 1
-        TONE 520 - k * 15, 1
-%assign k k + 1
-%endrep
-        SWEEP 400, 300, 12
+        TONE 2400, 36
         SND_END
-; Bail-out: sad descending "wah wah wah waaah"
+; Bail-out: two long falling beeps
         SOUND snd_bail, PRIO_BAIL
-        TONE 622, 18
-        REST 3
-        TONE 587, 18
-        REST 3
-        TONE 554, 18
-        REST 3
-        SWEEP 523, 440, 48
+        TONE 2800, 24
+        REST 4
+        TONE 2100, 36
         SND_END
 
-; End of a complete shift (music layer): "Feierabend" fanfare
+; End of a complete shift (music layer): short fanfare
         SOUND snd_end, PRIO_MUSIC
-        TONE 784, 8
-        TONE 659, 8
-        TONE 523, 8
-        REST 3
-        TONE 659, 8
-        TONE 784, 8
-        TONE 1047, 24
+        TONE 3136, 8
         REST 4
-        TONE 988, 6
-        TONE 1047, 36
+        TONE 2638, 8
+        REST 4
+        TONE 2094, 8
+        REST 4
+        TONE 3520, 30
         SND_END
 
 ; Traffic
