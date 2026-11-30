@@ -2,18 +2,21 @@
 # Creates an 86Box VM in build/vm/<name>/ with its own DOS 6.22 hard disk (C:)
 # that holds TAXI.COM and starts it from AUTOEXEC.BAT.
 #
-#   vm/mkvm.sh <name> <machine> <cpu_family> <cpu_speed_hz> <mem_kb>
+#   vm/mkvm.sh <name> <machine> <cpu_family> <cpu_speed_hz> <mem_kb> [floppy.img]
+#
+# With a floppy image the VM has no hard disk and boots from A: (360 KB drive).
 set -eu
 cd "$(dirname "$0")/.."
 ROOT=$(pwd)
 
-NAME=$1 MACHINE=$2 CPU_FAMILY=$3 CPU_SPEED=$4 MEM_KB=$5
+NAME=$1 MACHINE=$2 CPU_FAMILY=$3 CPU_SPEED=$4 MEM_KB=$5 FLOPPY=${6:-}
 BASE_VHD="$ROOT/vendor/dos622/dos622_client.vhd"
 VMDIR="$ROOT/build/vm/$NAME"
 VHD="$VMDIR/c.vhd"
 C="$VHD@@8704"                         # partition 1 starts at sector 17
 
 mkdir -p "$VMDIR"
+if [ -z "$FLOPPY" ]; then
 cp "$BASE_VHD" "$VHD"
 
 # Remove leftovers from the base image (OpenLNK tools, setup files)
@@ -34,6 +37,7 @@ printf '@ECHO OFF\r\nPROMPT $P$G\r\nPATH C:\\DOS;C:\\\r\nECHO.\r\nECHO TAXI RACE
 mcopy -o -i "$C" "$TMP/CONFIG.SYS" ::CONFIG.SYS
 mcopy -o -i "$C" "$TMP/AUTOEXEC.BAT" ::AUTOEXEC.BAT
 mcopy -o -i "$C" build/TAXI.COM ::TAXI.COM
+fi
 
 cat > "$VMDIR/86box.cfg" <<CFG
 [General]
@@ -59,11 +63,19 @@ hdc_1 = xta_wdxt150
 [Floppy and CD-ROM drives]
 fdd_01_type = 525_2dd
 fdd_02_type = none
+CFG
+
+if [ -n "$FLOPPY" ]; then
+    cp "$ROOT/$FLOPPY" "$VMDIR/a.img"
+    echo "fdd_01_fn = $VMDIR/a.img" >> "$VMDIR/86box.cfg"
+else
+    cat >> "$VMDIR/86box.cfg" <<CFG
 
 [Hard disks]
 hdd_01_fn = $VHD
 hdd_01_parameters = 17, 4, 306, 0, xta
 hdd_01_xta_channel = 0
 CFG
+fi
 
 echo "VM $NAME -> $VMDIR"

@@ -43,7 +43,8 @@ work per frame is reported in instructions (from frame start to the frame
 limiter's HLT) to make regressions visible.
 
 Usage (after ./build.sh):
-    python3 tools/emutest.py [--shots DIR]
+    python3 tools/emutest.py [--shots DIR]      (about 20 s)
+    python3 tools/emutest.py --long             (endurance: 15 min of game time)
 
 Requires: pip install -r tools/requirements.txt  (unicorn, pillow)
 Exit code 0 = all blits matched.
@@ -54,6 +55,7 @@ import os
 import random
 import re
 import subprocess
+import zlib
 import sys
 
 from unicorn import Uc, UC_ARCH_X86, UC_MODE_16, UC_HOOK_INTR, UC_HOOK_INSN, UC_HOOK_CODE
@@ -65,10 +67,19 @@ BUILD = os.path.join(ROOT, "build")
 PSP = 0x1000            # program segment
 CACHE = 0x2000          # segment returned by INT 21h/48h
 STUB = 0x0050           # segment holding a lone IRET (original vectors)
+STUB_CONT = 0x10        # ... and INT 0FEh: DOS continuing after INT 24h
+ENV = 0x0F00            # environment block (variables, program path)
+MEM_TOP = 0x4000        # first segment beyond the memory (256 KB machine)
 TICK_INSNS = 3000       # instructions per 120 Hz tick
+PROG_PATH = "A:\\GAMES\\TAXI.COM"
 
 SC = dict(esc=0x01, i=0x17, p=0x19, s=0x1F, f=0x21, h=0x23, m=0x32, ctrl=0x1D, space=0x39,
-          up=0x48, left=0x4B, right=0x4D, down=0x50)
+          up=0x48, left=0x4B, right=0x4D, down=0x50, enter=0x1C, bksp=0x0E)
+# letters / digits by scancode, German keyboard layout (Z and Y swapped)
+for _row, _sc in (("1234567890", 0x02), ("QWERTZUIOP", 0x10), ("ASDFGHJKL", 0x1E),
+                  ("YXCVBNM", 0x2C)):
+    for _k, _ch in enumerate(_row):
+        SC.setdefault("k" + _ch, _sc + _k)
 PIT_HZ = 1193182
 SOUNDS = ("snd_jingle", "snd_horn", "snd_board", "snd_warn", "snd_pay", "snd_thud",
           "snd_crash", "snd_bail")
@@ -80,7 +91,7 @@ def build_with_map():
     os.makedirs(test_dir, exist_ok=True)
     com = os.path.join(test_dir, "TAXI.COM")
     mapf = os.path.join(test_dir, "taxi.map")
-    subprocess.run(["nasm", "-f", "bin", "-I", BUILD + "/",
+    subprocess.run(["nasm", "-f", "bin", "-I", BUILD + "/", "-I", os.path.join(ROOT, "src") + "/",
                     "--before", f"[map symbols {mapf}]",
                     "-o", com, os.path.join(ROOT, "src", "taxi.asm")], check=True)
     sym = {}
@@ -110,10 +121,26 @@ def load_inc(*names):
 
 
 class Machine:
-    def __init__(self, code, sym, cmdline=""):
+    def __init__(self, code, sym, cmdline="", files=None, prog_path=PROG_PATH, mem_top=MEM_TOP):
         self.sym = sym
-        self.vec = {8: (STUB, 0), 9: (STUB, 0)}
+        self.vec = {8: (STUB, 0), 9: (STUB, 0), 0x23: (STUB, 0), 0x24: (STUB, 0)}
         self.exited = False
+        self.exit_code = None
+        # DOS: files (upper-case path -> bytes, shared with the caller),
+        # open handles, a write-protected disk (create -> INT 24h), memory
+        # blocks, text printed with AH = 09h
+        self.files = {} if files is None else files
+        self.handles = {}
+        self.write_protect = False
+        self.disk_full = False                  # writes store 10 bytes only
+        self.int24 = []                         # answers of the game's INT 24h handler
+        self.int24_ctx = None
+        self.dos_log = []                       # (AH, file name / size, result)
+        self.allocs, self.freed, self.resized = [], [], []
+        self.printed = ""
+        self.events = []                        # (screen routine, tick)
+        self.menu_ticks = 0                     # wait_tick calls (menus)
+        self.sp_bad = 0                         # frames started with an unexpected SP
         self.port60 = 0
         self.vs_reads = 0
         self.pit_latch = 0
@@ -133,9 +160,15 @@ class Machine:
         mu = self.mu = Uc(UC_ARCH_X86, UC_MODE_16)
         mu.mem_map(0, 0x100000)
         mu.mem_write(STUB * 16, b"\xcf")
+        mu.mem_write(STUB * 16 + STUB_CONT, b"\xcd\xfe")
         mu.mem_write(PSP * 16 + 0x100, code)
         cmd = (" " + cmdline) if cmdline else ""
         mu.mem_write(PSP * 16 + 0x80, bytes([len(cmd)]) + cmd.encode() + b"\r")
+        mu.mem_write(PSP * 16 + 2, mem_top.to_bytes(2, "little"))
+        if prog_path is not None:               # DOS 3+: variables, 0, count 1, path
+            env = b"COMSPEC=A:\\COMMAND.COM\0PATH=A:\\\0\0\x01\x00" + prog_path.encode() + b"\0"
+            mu.mem_write(ENV * 16, env)
+            mu.mem_write(PSP * 16 + 0x2C, ENV.to_bytes(2, "little"))
         for r in (UC_X86_REG_CS, UC_X86_REG_DS, UC_X86_REG_ES, UC_X86_REG_SS):
             mu.reg_write(r, PSP)
         mu.reg_write(UC_X86_REG_SP, 0xFFFE)
@@ -144,7 +177,7 @@ class Machine:
         mu.hook_add(UC_HOOK_INTR, self._int)
         mu.hook_add(UC_HOOK_INSN, self._in, None, 1, 0, UC_X86_INS_IN)
         mu.hook_add(UC_HOOK_INSN, self._out, None, 1, 0, UC_X86_INS_OUT)
-        for off, b in enumerate(code):
+        for off, b in enumerate(code[:sym["data_start"] - 0x100]):
             if b == 0xF4:                                   # HLT (or data byte)
                 a = PSP * 16 + 0x100 + off
                 mu.hook_add(UC_HOOK_CODE, self._hlt, None, a, a)
@@ -164,6 +197,16 @@ class Machine:
         self.isr_at = PSP * 16 + sym["isr_timer"]
         mu.hook_add(UC_HOOK_CODE, self._isr, None, self.isr_at,
                     PSP * 16 + sym["isr_keyboard"] - 1)
+        # screens: title, shift start, evaluation, name entry; menu ticks
+        for name in ("title_screen", "shift_init", "shift_end", "name_entry", "hi_save"):
+            a = PSP * 16 + sym[name]
+            mu.hook_add(UC_HOOK_CODE, lambda *_, n=name: self.events.append((n, self.now())),
+                        None, a, a)
+        a = PSP * 16 + sym["wait_tick"]
+        mu.hook_add(UC_HOOK_CODE, self._menu, None, a, a)
+
+    def _menu(self, *_):
+        self.menu_ticks += 1
 
     def _isr(self, mu, address, *_):
         if address == self.isr_at or not self.isr_insns:
@@ -172,6 +215,9 @@ class Machine:
 
     def _fstart(self, *_):
         self.f_start = self.chunks
+        # the main loop runs at the top level: SP = stack_top at every frame
+        if self.mu.reg_read(UC_X86_REG_SP) != self.sym["stack_top"]:
+            self.sp_bad += 1
         # per frame: physics steps run in the frame before, its game dt
         self.frames.append((self.phys - self.phys0, self.r16("g_dt")))
         self.phys0 = self.phys
@@ -209,13 +255,118 @@ class Machine:
         f = self.mu.reg_read(UC_X86_REG_FLAGS)
         self.mu.reg_write(UC_X86_REG_FLAGS, (f | 1) if cf else (f & ~1))
 
+    def _asciiz(self, seg, off):
+        b = bytes(self.mu.mem_read(seg * 16 + off, 128))
+        return b[:b.index(0)].decode("latin-1")
+
+    def _fail(self, code):
+        self.mu.reg_write(UC_X86_REG_AX, code)
+        self._flag_cf(True)
+
+    def _ok(self, ax=None):
+        if ax is not None:
+            self.mu.reg_write(UC_X86_REG_AX, ax)
+        self._flag_cf(False)
+
+    def _crit_error(self, regs):
+        """DOS meets a write-protected disk: it calls INT 24h (AH = 39h:
+        write, data area, fail / retry / ignore allowed; DI = 0: write
+        protect) with a frame returning to the INT 0FEh stub; that one
+        continues the DOS call with the handler's answer."""
+        mu = self.mu
+        s, o = self.vec[0x24]
+        if (s, o) == (STUB, 0):
+            raise RuntimeError("INT 24h: no handler of the game installed")
+        self.int24_ctx = regs
+        ss, sp = mu.reg_read(UC_X86_REG_SS), mu.reg_read(UC_X86_REG_SP)
+        for w in (mu.reg_read(UC_X86_REG_FLAGS), STUB, STUB_CONT):
+            sp = (sp - 2) & 0xFFFF
+            mu.mem_write(ss * 16 + sp, w.to_bytes(2, "little"))
+        mu.reg_write(UC_X86_REG_SP, sp)
+        mu.reg_write(UC_X86_REG_AX, 0x3900)
+        mu.reg_write(UC_X86_REG_DI, 0)
+        mu.reg_write(UC_X86_REG_CS, s)
+        mu.reg_write(UC_X86_REG_IP, o)
+
+    def _crit_done(self):
+        mu, regs = self.mu, self.int24_ctx
+        al = mu.reg_read(UC_X86_REG_AX) & 0xFF
+        self.int24.append(al)
+        for r, v in regs.items():
+            mu.reg_write(r, v)
+        self.int24_ctx = None
+        if al == 3:                             # fail: error 83 to the program
+            self._fail(83)
+        elif al == 2:                           # abort: the program would be terminated
+            raise RuntimeError("INT 24h answered 'abort'")
+        else:
+            raise RuntimeError(f"INT 24h answered {al} (only 'fail' is expected)")
+
+    def _dos_file(self, ah, al):
+        mu = self.mu
+        ds, dx = mu.reg_read(UC_X86_REG_DS), mu.reg_read(UC_X86_REG_DX)
+        bx, cx = mu.reg_read(UC_X86_REG_BX), mu.reg_read(UC_X86_REG_CX)
+        if ah == 0x41:
+            name = self._asciiz(ds, dx).upper()
+            self.dos_log.append((ah, name, "delete"))
+            if self.files.pop(name, None) is None:
+                return self._fail(2)
+            return self._ok()
+        if ah in (0x3C, 0x3D):
+            name = self._asciiz(ds, dx).upper()
+            if ah == 0x3C and self.write_protect:
+                regs = {r: mu.reg_read(r) for r in (UC_X86_REG_AX, UC_X86_REG_BX, UC_X86_REG_CX,
+                        UC_X86_REG_DX, UC_X86_REG_SI, UC_X86_REG_DI, UC_X86_REG_BP,
+                        UC_X86_REG_DS, UC_X86_REG_ES, UC_X86_REG_CS, UC_X86_REG_IP,
+                        UC_X86_REG_FLAGS)}
+                self.dos_log.append((ah, name, "INT 24h"))
+                return self._crit_error(regs)
+            if ah == 0x3D and name not in self.files:
+                self.dos_log.append((ah, name, "not found"))
+                return self._fail(2)
+            if ah == 0x3C:
+                self.files[name] = b""
+            h = 5 + len(self.handles)
+            while h in self.handles:
+                h += 1
+            self.handles[h] = [name, 0]
+            self.dos_log.append((ah, name, h))
+            return self._ok(h)
+        if bx not in self.handles:
+            return self._fail(6)
+        name, pos = self.handles[bx]
+        if ah == 0x3E:
+            del self.handles[bx]
+            self.dos_log.append((ah, name, 0))
+            return self._ok()
+        if ah == 0x3F:
+            data = self.files[name][pos:pos + cx]
+            mu.mem_write(ds * 16 + dx, data)
+            self.handles[bx][1] += len(data)
+            self.dos_log.append((ah, name, len(data)))
+            return self._ok(len(data))
+        if ah == 0x40:
+            data = bytes(mu.mem_read(ds * 16 + dx, cx))[:10 if self.disk_full else cx]
+            f = self.files[name]
+            self.files[name] = f[:pos] + data + f[pos + len(data):]
+            self.handles[bx][1] += len(data)
+            self.dos_log.append((ah, name, len(data)))
+            return self._ok(len(data))
+
     def _int(self, mu, intno, _):
         ax = mu.reg_read(UC_X86_REG_AX)
         ah, al = ax >> 8, ax & 0xFF
-        if intno == 0x21:
-            if ah in (0x4A, 0x49):
+        if intno == 0xFE:
+            self._crit_done()
+        elif intno == 0x21:
+            if ah == 0x4A:
+                self.resized.append(mu.reg_read(UC_X86_REG_BX))
+                self._flag_cf(False)
+            elif ah == 0x49:
+                self.freed.append(mu.reg_read(UC_X86_REG_ES))
                 self._flag_cf(False)
             elif ah == 0x48:
+                self.allocs.append(mu.reg_read(UC_X86_REG_BX))
                 mu.reg_write(UC_X86_REG_AX, CACHE)
                 self._flag_cf(False)
             elif ah == 0x35:
@@ -226,8 +377,15 @@ class Machine:
                 self.vec[al] = (mu.reg_read(UC_X86_REG_DS), mu.reg_read(UC_X86_REG_DX))
             elif ah == 0x4C:
                 self.exited = True
+                self.exit_code = al
                 mu.emu_stop()
-            elif ah != 0x09:
+            elif ah == 0x09:
+                ds, dx = mu.reg_read(UC_X86_REG_DS), mu.reg_read(UC_X86_REG_DX)
+                b = bytes(mu.mem_read(ds * 16 + dx, 1024))
+                self.printed += b[:b.index(b"$")].decode("cp437")
+            elif ah in (0x3C, 0x3D, 0x3E, 0x3F, 0x40, 0x41):
+                self._dos_file(ah, al)
+            else:
                 raise RuntimeError(f"unhandled INT 21h AH={ah:02X}")
         elif intno == 0x10:
             if ah == 0x0F:
@@ -472,12 +630,12 @@ class Checker:
         self.blocks = s["MAP_BLOCKS"]
         # traffic sprites: descriptors from the binary, raw data from the
         # .inc, pre-shifted here independently of the game's code
-        desc = code_bytes(m)[s["ai_desc"] - 0x100:][:8 * s["AI_SPRITES"]]
+        desc = data["ai_desc"]          # (the db lines: wb, h per sprite)
         names = [f"car{t}{d}" for t in range(s["AI_CAR_TYPES"]) for d in "eswn"] + \
             ["ped0", "ped1"] + [f"part{k}" for k in range(4)]
         self.ai = []                    # per sprite: wb, h, raw, 4 shifted frames
         for k, name in enumerate(names):
-            wb, h = desc[8 * k + 6], desc[8 * k + 7]
+            wb, h = desc[2 * k], desc[2 * k + 1]
             raw, rb = data["ai_raw_" + name], wb - 1
             frames = []
             for sh in (0, 2, 4, 6):
@@ -500,6 +658,9 @@ class Checker:
         self.max_on = [0, 0, 0]
         self.spawns_checked = 0
         self.blits = 0
+        self.every = 1                  # --long: byte-exact check of every n-th frame only
+        self.rules = True               # (and then without the frame-to-frame traffic rules)
+        self.checked = 0
         self.worst = 0
         self.overlaps = 0
         self.taxi_seen = 0
@@ -630,6 +791,9 @@ class Checker:
 
     def check(self):
         self.blits += 1
+        if self.blits % self.every:
+            return
+        self.checked += 1
         self.cams.add((self.m.r16("cam_x"), self.m.r16("cam_y")))
         wb = self.vp_w // 8
         bad = 0
@@ -648,7 +812,8 @@ class Checker:
         self.worst = max(self.worst, bad)
         if self.overlap():
             self.overlaps += 1
-        self.traffic_rules()
+        if self.rules:
+            self.traffic_rules()
 
     def fail(self, name):
         self.bad[name] = self.bad.get(name, 0) + 1
@@ -741,6 +906,42 @@ class Checker:
 
 def code_bytes(m):
     return bytes(m.mu.mem_read(PSP * 16 + 0x100, m.sym["code_end"] - 0x100))
+
+
+def boot(m, limit=3000):
+    """Startup (unpacking, pre-shifting, highscores) until the title screen
+    waits for a key."""
+    for _ in range(limit):
+        if m.menu_ticks or m.exited:
+            break
+        m.tick()
+    if not m.menu_ticks:
+        raise RuntimeError("no title screen")
+    m.ticks(4)
+
+
+def start_shift(m, key="enter"):
+    """Title screen -> Enter (or Space) -> runs until the first frame of
+    the shift."""
+    n = len(m.frames)
+    for _ in range(6):                   # (the title ignores keys for a moment)
+        m.tap(key)
+        for _ in range(100):
+            m.tick()
+            if len(m.frames) > n:
+                return
+    raise RuntimeError("shift did not start")
+
+
+def leave(m, limit=40):
+    """ESC until the program has exited: shift -> evaluation -> title ->
+    DOS (each screen ignores keys for a moment, so ESC is repeated)."""
+    for _ in range(limit):
+        if m.exited:
+            return True
+        m.tap("esc")
+        m.ticks(30)
+    return m.exited
 
 
 def minimap_ok(m, data):
@@ -838,6 +1039,7 @@ def pause_check(m, c, data, fails, label, drive):
     m.tap("p")
     m.ticks(12)
     t0, n0, blits0, before = m.now(), len(m.snd_log), c.blits, game_state(m)
+    fp = len(m.frames)                   # frames started from here on are paused
     m.tap("h")                           # (no horn while paused)
     m.ticks(80)
     m.tap("i")                           # still drawn: inverted and back
@@ -855,7 +1057,7 @@ def pause_check(m, c, data, fails, label, drive):
         fails.append(f"{label}: speaker not off while paused")
     if not shown or c.blits - blits0 < 20:
         fails.append(f"{label}: PAUSE not shown / no frames drawn")
-    steps = sum(f[0] for f in m.frames[-25:])
+    steps = sum(f[0] for f in m.frames[fp:])
     clock = m.r16("time_left") * 120 - m.r16("sec_acc")
     m.tap("p")
     f0 = len(m.frames)
@@ -1318,10 +1520,8 @@ def traffic_scenario(code, sym, data, shots):
     c = Checker(m, data)
     s, fails = sym, []
     print("[traffic]")
-    for _ in range(2000):
-        if m.vec[9] != (STUB, 0):
-            break
-        m.tick()
+    boot(m)
+    start_shift(m)
     m.ticks(240)                         # standing: traffic comes in from the edges
     car, ped, _ = m.pools()
     print(f"  after 2 s standing: {sum(car['on'])} cars, {sum(ped['on'])} pedestrians")
@@ -1421,10 +1621,8 @@ def sound_scenario(code, sym, data):
     c = Checker(m, data)
     s, fails = sym, []
     print("[sound]")
-    for _ in range(2000):
-        if m.vec[9] != (STUB, 0):
-            break
-        m.tick()
+    boot(m)
+    start_shift(m)
     snd = {n: m.sound(n) for n in SOUNDS}
     for n, (prio, seq) in snd.items():
         f = [PIT_HZ / d for d in seq if d]
@@ -1537,18 +1735,19 @@ def sound_scenario(code, sym, data):
     if m.r8("snd_off") or m.text(0, 73, 7) != "Ton an " or not heard(m, t0, "snd_horn"):
         fails.append("unmute: no sound / HUD not updated")
 
-    # ESC while the horn plays: speaker off, channel 2 sane
+    # ESC while the horn plays: the shift ends, the speaker is off at once
+    # (evaluation of an aborted shift: no fanfare); then title, DOS: channel
+    # 2 left sane
     m.tap("h")
     m.ticks(6)
     playing = bool(m.speaker(m.now())[-1])
     m.tap("esc")
-    for _ in range(50):
-        m.tick()
-        if m.exited:
-            break
-    print(f"  exit while a sound plays ({playing}): speaker off {not m.port61 & 3}, "
-          f"channel 2 {m.snd_log[-3:]}")
-    if not playing or not m.exited or not exit_sound_ok(m):
+    m.ticks(12)
+    off_at_once = not m.port61 & 3 and not any(m.speaker(m.now() - 2))
+    left = leave(m)
+    print(f"  ESC while a sound plays ({playing}): speaker off {off_at_once}, after exit "
+          f"{not m.port61 & 3}, channel 2 {m.snd_log[-3:]}")
+    if not playing or not off_at_once or not left or not exit_sound_ok(m):
         fails.append("exit: speaker / PIT channel 2 not left sane")
     if not freqs_ok(m):
         fails.append("frequency outside 300..2000 Hz")
@@ -1588,10 +1787,8 @@ def scenario(code, sym, data, cmdline, shots, name):
         status(label)
 
     print(f"[{name}] args={cmdline!r}")
-    for _ in range(2000):                # startup (city setup) until INT 09h is ours
-        if m.vec[9] != (STUB, 0):
-            break
-        m.tick()
+    boot(m)                              # startup, title screen
+    start_shift(m)
     step("start", 40)
     x0 = m.r16("pos_x")
     step("gas east", 160, "up", coast=0)
@@ -1715,15 +1912,12 @@ def scenario(code, sym, data, cmdline, shots, name):
     if c.taxi_seen < c.blits:
         fails.append(f"taxi off screen in {c.blits - c.taxi_seen} frames")
 
-    m.tap("esc")
-    for _ in range(50):
-        m.tick()
-        if m.exited:
-            break
-    if not m.exited:
+    if not leave(m):
         fails.append("no exit on ESC")
-    if m.vec[8] != (STUB, 0) or m.vec[9] != (STUB, 0):
-        fails.append("interrupt vectors not restored")
+    if any(v != (STUB, 0) for v in m.vec.values()):
+        fails.append(f"interrupt vectors not restored: {m.vec}")
+    if m.sp_bad:
+        fails.append(f"stack pointer off in {m.sp_bad} frames")
     if not exit_sound_ok(m):
         fails.append(f"speaker / PIT channel 2 not left sane at exit {m.snd_log[-4:]}")
     if not freqs_ok(m):
@@ -1740,9 +1934,635 @@ def scenario(code, sym, data, cmdline, shots, name):
     return not fails
 
 
+# --- teleport rides, LZ4, startup, options, shifts and highscores -------------
+
+def place_taxi(m, x, y):
+    m.sync()
+    for var, v in (("pos_x", x), ("pos_xf", 0), ("pos_y", y), ("pos_yf", 0),
+                   ("vx", 0), ("vy", 0), ("v_fwd", 0), ("v_lat", 0)):
+        m.w16(var, v)
+    m.w8("theta", 0)
+    m.w8("spr_idx", 0)
+
+
+def stop_near(m, c, x, y):
+    """Taxi standing on the road next to (x, y), not touching obstacles."""
+    for dy in (16, -16):
+        for dx in (0, 8, -8, 16, -16):
+            place_taxi(m, x + dx, y + dy)
+            t = c.tile_index((x + dx) // 32, (y + dy) // 16)
+            if c.attr[t] & 0x10 and not c.overlap():
+                return True
+    return False
+
+
+def quick_ride(m, c, k=0):
+    """One fare by teleporting (traffic off): next to a waiting passenger,
+    boarding, next to the destination. -> money paid (0 = failed)."""
+    s = m.sym
+    if m.r8("g_state") != 0:
+        return 0
+    busy = m.mu.mem_read(PSP * 16 + s["spot_busy"], s["NUM_PICKUP"])
+    spots = [i for i, v in enumerate(busy) if v]
+    i = spots[(k * 97 + 13) % len(spots)]
+    px, py = (int.from_bytes(m.mu.mem_read(PSP * 16 + s["pickup_pos"] + i * 4 + o, 2), "little")
+              for o in (0, 2))
+    if not stop_near(m, c, px, py):
+        return 0
+    m.ticks(24)
+    if m.r8("g_state") != 1:
+        return 0
+    m.ticks(80)
+    acc = m.r16("account")
+    if m.r8("g_state") != 2 or not stop_near(m, c, m.r16("tgt_x"), m.r16("tgt_y")):
+        return 0
+    m.ticks(12)
+    if m.r8("g_state") != 3:
+        return 0
+    m.ticks(140)
+    return m.r16("account") - acc
+
+
+def lz4_scenario():
+    """Round trip of tools/lz4pack.py and the 8086 decoder src/lz4.asm (run
+    in Unicorn): edge cases (empty, one byte, literal runs >= 15 + 255, long
+    and overlapping matches), random data, the game's tables and title
+    picture; in-place decoding with the computed margin; cross-checks with
+    the reference 'lz4' tool if it is installed (it must decode our blocks,
+    our decoder must decode its blocks)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import lz4pack
+    print("[lz4]")
+    fails = []
+    src = os.path.join(BUILD, "test", "lz4test.asm")
+    with open(src, "w") as f:
+        f.write("        CPU 8086\n        BITS 16\n        ORG 0\n        cld\n"
+                "        call lz4_unpack\n        hlt\n%include \"lz4.asm\"\n")
+    out = os.path.join(BUILD, "test", "lz4test.bin")
+    subprocess.run(["nasm", "-f", "bin", "-I", os.path.join(ROOT, "src") + "/", "-o", out, src],
+                   check=True)
+    stub = open(out, "rb").read()
+    CODE, IN, OUT = 0x1000, 0x2000, 0x3000
+
+    def run(block, n, inplace=False, margin=0):
+        mu = Uc(UC_ARCH_X86, UC_MODE_16)
+        mu.mem_map(0, 0x100000)
+        mu.mem_write(CODE * 16, stub)
+        if inplace:                      # block at the end of the output (+ margin)
+            seg, si = OUT, n + margin - len(block)
+        else:
+            seg, si = IN, 0
+        mu.mem_write(seg * 16 + si, block)
+        count = [0]
+        mu.hook_add(UC_HOOK_CODE, lambda *_: count.__setitem__(0, count[0] + 1))
+        for r, v in ((UC_X86_REG_CS, CODE), (UC_X86_REG_DS, seg), (UC_X86_REG_ES, OUT),
+                     (UC_X86_REG_SS, 0x8000), (UC_X86_REG_SP, 0xFFFE), (UC_X86_REG_SI, si),
+                     (UC_X86_REG_CX, len(block)), (UC_X86_REG_DI, 0)):
+            mu.reg_write(r, v)
+        end = CODE * 16 + stub.index(b"\xf4")
+        mu.emu_start(CODE * 16, end, count=50_000_000)
+        ok = mu.reg_read(UC_X86_REG_DI) == n and mu.reg_read(UC_X86_REG_DS) == seg \
+            and mu.reg_read(UC_X86_REG_SI) == si + len(block)
+        return bytes(mu.mem_read(OUT * 16, n)), ok, count[0]
+
+    rng = random.Random(7)
+    cases = {
+        "empty": b"", "one byte": b"x", "12 bytes": b"abcdefghijkl",
+        "zeros 60000": bytes(60000),
+        "random 300": bytes(rng.randrange(256) for _ in range(300)),
+        "random 5000": bytes(rng.randrange(256) for _ in range(5000)),
+        "period 1..3": b"a" * 40 + b"ab" * 40 + b"abc" * 300 + b"tail.",
+        "text": b"TAXI RACER " * 50 + b"HAUPTBAHNHOF STADION MARKTPLATZ " * 20,
+        "mixed": b"".join(bytes(rng.randrange(256) for _ in range(rng.randrange(1, 40))) +
+                          bytes([rng.randrange(4)]) * rng.randrange(4, 400) for _ in range(60)),
+        "tables": open(os.path.join(BUILD, "tables.bin"), "rb").read(),
+        "title": open(os.path.join(BUILD, "title.bin"), "rb").read(),
+    }
+    have_lz4 = subprocess.run(["sh", "-c", "command -v lz4"], capture_output=True).returncode == 0
+    for name, data in cases.items():
+        block = lz4pack.compress(data)
+        mg = lz4pack.margin(block, len(data))
+        res, ok, insns = run(block, len(data))
+        res2, ok2, _ = run(block, len(data), True, mg)
+        ref = ""
+        if have_lz4:
+            r = subprocess.run(["lz4", "-d", "-c"], input=lz4pack.frame(block), capture_output=True)
+            ok3 = r.returncode == 0 and r.stdout == data
+            r = subprocess.run(["lz4", "-12", "-c", "--no-frame-crc"], input=data, capture_output=True)
+            try:
+                assert data, "an empty input is a frame without blocks"
+                rb = lz4pack.unframe(r.stdout)
+                res4, ok4, _ = run(rb, len(data))
+                ok4 = ok4 and res4 == data
+                ref = f", lz4 -12 {len(rb)}"
+            except AssertionError:       # (stored uncompressed: incompressible input)
+                ok4 = True
+                ref = ", lz4 -12 stored" if data else ", lz4 -12 no block"
+            if not ok3 or not ok4:
+                fails.append(f"{name}: reference lz4 cross-check failed ({ok3}, {ok4})")
+        print(f"  {name:12s} {len(data):6d} -> {len(block):6d} bytes{ref}, margin {mg:3d}, "
+              f"{insns:7d} instructions")
+        if res != data or not ok:
+            fails.append(f"{name}: asm decoder output differs")
+        if res2 != data or not ok2:
+            fails.append(f"{name}: in-place decoding with margin {mg} failed")
+        if lz4pack.decompress(block) != data:
+            fails.append(f"{name}: Python decoder output differs")
+    t = lz4pack.compress(cases["tables"])
+    ti = lz4pack.compress(cases["title"])
+    c1, c2 = lz4pack.cycles_8086(t), lz4pack.cycles_8086(ti)
+    print(f"  decode time estimate (8086 clocks at 7.16 MHz; the V30 is faster): tables "
+          f"{c1 / 7159:.0f} ms (once at startup), title {c2 / 7159:.0f} ms (each title / "
+          f"evaluation screen); reference lz4 tool {'used' if have_lz4 else 'not installed'}")
+    print(f"  {'OK' if not fails else 'FAILED: ' + '; '.join(fails)}")
+    return not fails
+
+
+def startup_scenario(code, sym, data):
+    """Startup: memory (block resized to the program, one graphics segment,
+    everything below 200 KB, freed at exit), the unpacked tables equal the
+    assembled ones (relocated pointers included), the title picture in VRAM
+    equals build/title.bin outside the text cells; not enough memory: message
+    and exit code 1 before anything is changed."""
+    print("[startup]")
+    fails = []
+    s = sym
+    m = Machine(code, sym, "")
+    boot(m)
+    tables = open(os.path.join(BUILD, "tables.bin"), "rb").read()
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("lz4pack", os.path.join(ROOT, "tools", "lz4pack.py"))
+    lz4pack = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lz4pack)
+    relocs = lz4pack.relocations(tables, open(os.path.join(BUILD, "tables_hi.bin"), "rb").read())
+    want = bytearray(tables)
+    for o in relocs:
+        v = int.from_bytes(want[o:o + 2], "little") + s["unpack_base"]
+        want[o:o + 2] = v.to_bytes(2, "little")
+    got = bytes(m.mu.mem_read(PSP * 16 + s["unpack_base"], len(tables)))
+    if got != bytes(want):
+        bad = [i for i in range(len(tables)) if got[i] != want[i]]
+        fails.append(f"unpacked tables differ at {len(bad)} bytes (first {bad[:4]})")
+    title = open(os.path.join(BUILD, "title.bin"), "rb").read()
+    text_rows = set(range(s["PANEL_ROW"], s["PANEL_ROW"] + 14)) | {23, 24}
+    diff = 0
+    for y in range(200):
+        line = m.vram_line(y)
+        ref = title[(y & 1) * 8192 + (y >> 1) * 80:][:80]
+        for x in range(80):
+            in_panel = y // 8 in text_rows and (y // 8 >= 23 or
+                                                s["PANEL_COL"] <= x < s["PANEL_COL"] + s["PANEL_W"])
+            if not in_panel and line[x] != ref[x]:
+                diff += 1
+    if diff:
+        fails.append(f"title picture differs in {diff} bytes")
+    seg = (s["prog_end"] + 15) // 16
+    gfx = m.allocs[0] if m.allocs else 0
+    total = (seg + 1 + gfx + 1) * 16
+    print(f"  memory: program block {seg * 16} bytes (resized to {m.resized}), graphics segment "
+          f"{gfx * 16} bytes, total {total} bytes = {total / 1024:.1f} KB with the 2 MCBs "
+          f"(limit 200 KB); stack {s['STACK_SIZE']} bytes")
+    print(f"  unpacked tables: {len(tables)} bytes, {len(relocs)} pointers relocated; "
+          f"title picture in VRAM: {'OK' if not diff else 'differs'}")
+    if m.resized != [seg] or len(m.allocs) != 1 or gfx != s["GFX_PARAS"] or total > 200 * 1024:
+        fails.append(f"memory: resize {m.resized}, allocations {m.allocs}")
+    if not leave(m) or m.freed != [CACHE] or m.exit_code != 0:
+        fails.append(f"exit: freed {m.freed}, exit code {m.exit_code}")
+    # too little memory (DOS gave less than the program needs)
+    m = Machine(code, sym, "", mem_top=PSP + seg - 1)
+    for _ in range(200):
+        if m.exited:
+            break
+        m.tick()
+    print(f"  too little memory: exit code {m.exit_code}, printed {m.printed.strip()!r}")
+    if m.exit_code != 1 or "Speicher" not in m.printed or m.allocs or \
+            any(v != (STUB, 0) for v in m.vec.values()):
+        fails.append("too little memory not handled")
+    print(f"  {'OK' if not fails else 'FAILED: ' + '; '.join(fails)}")
+    return not fails
+
+
+def options_scenario(code, sym, data):
+    """Command line: /INV and -inv (any case) start inverted (frames checked
+    byte for byte in inverse), /? prints the usage (exit code 0), unknown
+    options print it with exit code 1 before anything is changed."""
+    print("[options]")
+    fails = []
+    for args in ("/INV", "-inv", "  /Inv  "):
+        m = Machine(code, sym, args)
+        c = Checker(m, data)
+        boot(m)
+        start_shift(m)
+        m.press("up")
+        m.ticks(60)
+        m.release("up")
+        m.ticks(20)
+        ok = m.r8("inv_mode") == 1 and c.blits > 5 and not c.worst
+        print(f"  {args!r:10s}: inverted {m.r8('inv_mode')}, {c.blits} frames byte-exact "
+              f"{not c.worst}")
+        if not ok or not leave(m):
+            fails.append(f"{args}: not started inverted")
+    for args, code_want in (("/?", 0), ("/X", 1), ("/INVX", 1), ("INV", 1), ("/INV /Q", 1)):
+        m = Machine(code, sym, args)
+        for _ in range(100):
+            if m.exited:
+                break
+            m.tick()
+        print(f"  {args!r:10s}: exit code {m.exit_code}, usage printed {'Aufruf' in m.printed}")
+        if m.exit_code != code_want or "Aufruf: TAXI [/INV]" not in m.printed or m.allocs \
+                or any(v != (STUB, 0) for v in m.vec.values()):
+            fails.append(f"{args}: exit code {m.exit_code}")
+    print(f"  {'OK' if not fails else 'FAILED: ' + '; '.join(fails)}")
+    return not fails
+
+
+def hi_parse(b):
+    """TAXI.HI -> (valid, [(name, money, rides)])."""
+    if len(b) != 128 or b[:6] != b"TXHI\x01\x0a":
+        return False, []
+    h = 0
+    for i in range(0, 126, 2):
+        h = ((h << 1 | h >> 15) & 0xFFFF) + int.from_bytes(b[i:i + 2], "little") & 0xFFFF
+    ent = [(b[6 + k * 12:14 + k * 12].decode(), int.from_bytes(b[14 + k * 12:16 + k * 12], "little"),
+            int.from_bytes(b[16 + k * 12:18 + k * 12], "little")) for k in range(10)]
+    return h == int.from_bytes(b[126:128], "little"), ent
+
+
+def hi_lines(m, data):
+    """Highscore lines shown on the title screen (VRAM, game font)."""
+    f, out = data["font8"], []
+    for row in range(m.sym["PANEL_ROW"] + 2, m.sym["PANEL_ROW"] + 12):
+        txt = ""
+        for col in range(m.sym["PANEL_COL"] + 3, m.sym["PANEL_COL"] + 32):
+            cell = [m.vram_line(row * 8 + j)[col] for j in range(8)]
+            ch = next((chr(32 + k) for k in range(64) if f[k * 8:k * 8 + 8] == cell), "?")
+            txt += ch
+        out.append(txt)
+    return out
+
+
+def screen_text(m, data, row, col, n):
+    f, txt = data["font8"], ""
+    for x in range(col, col + n):
+        cell = [m.vram_line(row * 8 + j)[x] for j in range(8)]
+        txt += next((chr(32 + k) for k in range(64) if f[k * 8:k * 8 + 8] == cell), "?")
+    return txt
+
+
+def type_name(m, text):
+    for ch in text:
+        m.tap("bksp" if ch == "<" else "k" + ch)
+        m.ticks(6)
+
+
+def wait_event(m, name, limit=6000):
+    m.resume()                           # (after sync() the machine stands still)
+    n = sum(1 for e in m.events if e[0] == name)
+    for _ in range(limit):
+        if sum(1 for e in m.events if e[0] == name) > n or m.exited:
+            break
+        m.tick()
+    m.ticks(4)
+
+
+def shift_scenario(code, sym, data, shots):
+    """Title screen with the default list (no TAXI.HI next to the program),
+    shift clock in the HUD (game time, frozen while paused), a shift ending
+    on the clock: evaluation (earnings, rides, bail-outs, crashes, best
+    fare, rating, fanfare), name entry (German layout, Backspace), TAXI.HI
+    written (checksum) and the new entry marked on the title; a shift ended
+    with ESC (no rating, no entry); loading the file in a new run; a
+    write-protected disk (the game's INT 24h handler answers 'fail', the
+    list stays in memory); corrupt, short and long files (defaults); no
+    program path (current directory); exit: vectors, memory, stack."""
+    print("[shift]")
+    s, fails = sym, []
+    files = {}
+    hi = PROG_PATH.rsplit("\\", 1)[0] + "\\TAXI.HI"
+    m = Machine(code, sym, "", files)
+    c = Checker(m, data)
+    boot(m)
+    lines = hi_lines(m, data)
+    print(f"  title: {lines[0].strip()!r} ... {lines[-1].strip()!r}; looked for {m.dos_log[:1]}")
+    if lines[0].rstrip() != "  1. ANNA      $  400       8" or m.dos_log[:1] != [(0x3D, hi, "not found")]:
+        fails.append(f"title: default list / file name ({lines[0]!r}, {m.dos_log[:1]})")
+    if screen_text(m, data, s["PANEL_ROW"], 55, 11) != "BESTENLISTE" or \
+            not hud_text(m, data, 23, 2, "ENTER/LEERTASTE: SCHICHT STARTEN"):
+        fails.append("title: heading / keys not shown")
+    if shots:
+        screenshot(m, os.path.join(shots, "title.png"))
+    # shift clock
+    start_shift(m)
+    m.ticks(12)
+    clock0 = screen_text(m, data, 0, s["CLOCK_COL"], 5)
+    m.ticks(240)
+    m.tap("p")                           # paused: the clock stands still
+    m.ticks(240)
+    left_p = m.r16("shift_left")
+    m.tap("p")
+    m.ticks(4)
+    clock1 = screen_text(m, data, 0, s["CLOCK_COL"], 5)
+    print(f"  shift clock: {clock0!r} -> {clock1!r} after 2 s driving + 2 s pause")
+    if clock0 != " 5:00" or clock1 not in (" 4:58", " 4:57") or left_p != m.r16("shift_left"):
+        fails.append(f"shift clock: {clock0!r} -> {clock1!r}")
+    m.traffic(False)
+    paid = quick_ride(m, c, 0) + quick_ride(m, c, 1)
+    crashes, rides_n = m.r16("crashes"), m.r16("rides")
+    m.sync()
+    m.w16("shift_left", 2)               # (test hook: end the shift soon)
+    t_end = m.now()
+    wait_event(m, "shift_end")
+    m.ticks(40)
+    acc = m.r16("account")
+    ev = [screen_text(m, data, s["PANEL_ROW"] + k, s["PANEL_COL"] + 3, 25) for k in (2, 3, 4, 5, 6)]
+    head = screen_text(m, data, s["PANEL_ROW"], s["PANEL_COL"], s["PANEL_W"]).strip()
+    rating = screen_text(m, data, s["PANEL_ROW"] + 8, s["PANEL_COL"], s["PANEL_W"]).strip()
+    record = screen_text(m, data, s["PANEL_ROW"] + 10, s["PANEL_COL"], s["PANEL_W"]).strip()
+    print(f"  evaluation after {m.now() - t_end} ticks: {head!r}, {[e.strip() for e in ev]}, "
+          f"{rating!r}, {record!r}")
+    want = [f"EINNAHMEN          ${acc:5d}", f"FAHRTEN             {rides_n:5d}",
+            f"AUSGESTIEGEN        {m.r16('bailouts'):5d}", f"CRASHS              {crashes:5d}",
+            f"BESTE FAHRT        ${m.r16('best_fare'):5d}"]
+    if head != "SCHICHTENDE!" or [e.rstrip() for e in ev] != want or paid != acc or not paid:
+        fails.append(f"evaluation: {head!r} {ev} (want {want}, paid {paid})")
+    exp_rating = next(t for lim, t in ((400, "TAXI-K\\NIG DER STADT!"), (250, "PROFI AM STEUER!"),
+                                       (120, "SOLIDE SCHICHT."), (40, "DA GEHT NOCH WAS."),
+                                       (0, "AB IN DIE FAHRSCHULE!")) if acc >= lim)
+    rank = sum(1 for v in (400, 320, 260, 200, 150, 110, 80, 50, 30, 15) if v >= acc)
+    if rating != exp_rating or record != f"NEUER REKORD! PLATZ {rank + 1}":
+        fails.append(f"evaluation: rating {rating!r} / {record!r} (rank {rank + 1})")
+    if shots:
+        screenshot(m, os.path.join(shots, "evaluation.png"))
+    m.ticks(60)
+    type_name(m, "TESTX<Z1")             # Backspace; Z by the German layout
+    m.ticks(40)
+    name_shown = screen_text(m, data, s["PANEL_ROW"] + 11, s["PANEL_COL"] + 10, 14)
+    if shots:
+        screenshot(m, os.path.join(shots, "name.png"))
+    m.tap("enter")
+    m.ticks(20)
+    if find(m.speaker(t_end), m.sound("snd_end")[1]) < 0:   # (plays while the name is typed)
+        fails.append("evaluation: no fanfare")
+    ok, ent = hi_parse(files.get(hi, b""))
+    print(f"  name {name_shown!r} -> {hi}: valid {ok}, place {rank + 1} = {ent[rank] if ok else None}")
+    if not name_shown.startswith("NAME: TESTZ1") or not ok or \
+            ent[rank] != ("TESTZ1  ", acc, rides_n) or ent[0][0] != "ANNA    " and rank:
+        fails.append(f"name entry / TAXI.HI: {name_shown!r}, {ent}")
+    m.ticks(120)
+    m.tap("enter")
+    wait_event(m, "title_screen")
+    m.ticks(10)
+    lines = hi_lines(m, data)
+    if not lines[rank].startswith(f">{rank + 1:2d}. TESTZ1") or lines[-1].strip().endswith("$   15       1"):
+        fails.append(f"title: new entry not shown / marked ({lines[rank]!r}, {lines[-1]!r})")
+    if shots:
+        screenshot(m, os.path.join(shots, "title_new.png"))
+    # ESC during a shift: no rating, no name entry, no file written
+    writes = len([e for e in m.dos_log if e[0] == 0x3C])
+    start_shift(m, "space")
+    m.ticks(100)
+    m.tap("esc")
+    wait_event(m, "shift_end")
+    m.ticks(140)
+    head = screen_text(m, data, s["PANEL_ROW"], s["PANEL_COL"], s["PANEL_W"]).strip()
+    rating = screen_text(m, data, s["PANEL_ROW"] + 8, s["PANEL_COL"], s["PANEL_W"]).strip()
+    names = sum(1 for e in m.events if e[0] == "name_entry")
+    print(f"  ESC in a shift: {head!r}, {rating!r}, name entries {names}")
+    if head != "SCHICHT ABGEBROCHEN" or rating != "KEINE WERTUNG" or names != 1 or \
+            len([e for e in m.dos_log if e[0] == 0x3C]) != writes:
+        fails.append("ESC in a shift: evaluation wrong")
+    m.tap("enter")
+    wait_event(m, "title_screen")
+    leave(m)
+    if not m.exited or m.exit_code != 0 or any(v != (STUB, 0) for v in m.vec.values()) or \
+            m.freed != [CACHE] or m.sp_bad or m.handles:
+        fails.append(f"exit: {m.exit_code}, vectors {m.vec}, freed {m.freed}, sp {m.sp_bad}, "
+                     f"open files {m.handles}")
+    if c.worst or c.overlaps:
+        fails.append("viewport mismatch")
+
+    # a new run loads the list; a write-protected disk: INT 24h -> fail
+    m = Machine(code, sym, "", files)
+    c = Checker(m, data)
+    boot(m)
+    lines = hi_lines(m, data)
+    loaded = lines[rank].startswith(f" {rank + 1:2d}. TESTZ1")
+    m.write_protect = True
+    before = files[hi]
+    start_shift(m)
+    m.traffic(False)
+    quick_ride(m, c, 2)
+    quick_ride(m, c, 3)
+    m.sync()
+    m.w16("shift_left", 1)
+    wait_event(m, "shift_end")
+    m.ticks(120)
+    type_name(m, "WP")
+    m.tap("enter")
+    m.ticks(160)
+    m.tap("enter")
+    wait_event(m, "title_screen")
+    m.ticks(10)
+    lines = hi_lines(m, data)
+    kept = any(ln[5:13] == "WP      " for ln in lines)
+    print(f"  new run: list loaded {loaded}; write-protected: INT 24h answers {m.int24}, "
+          f"file unchanged {files[hi] == before}, entry kept in memory {kept}")
+    if not loaded or m.int24 != [3] or files[hi] != before or not kept or m.exited:
+        fails.append("write-protected disk not handled")
+    if not leave(m) or m.exit_code != 0 or m.vec[0x24] != (STUB, 0):
+        fails.append("exit after the write error")
+
+    # disk full: short write -> the incomplete file is deleted, the list stays in memory
+    f3 = {hi: files[hi]}
+    m = Machine(code, sym, "", f3)
+    c3 = Checker(m, data)
+    boot(m)
+    m.disk_full = True
+    start_shift(m)
+    m.traffic(False)
+    quick_ride(m, c3, 4)
+    m.sync()
+    m.w16("shift_left", 1)
+    wait_event(m, "shift_end")
+    m.ticks(120)
+    type_name(m, "FULL")
+    m.tap("enter")
+    m.ticks(160)
+    m.tap("enter")
+    wait_event(m, "title_screen")
+    m.ticks(10)
+    kept = any(ln[5:13] == "FULL    " for ln in hi_lines(m, data))
+    deleted = [e for e in m.dos_log if e[0] == 0x41]
+    print(f"  disk full: incomplete file deleted {hi not in f3 and bool(deleted)}, entry kept in memory {kept}")
+    if hi in f3 or not deleted or not kept or m.handles or not leave(m):
+        fails.append("disk full not handled")
+
+    # corrupt, short, long files -> defaults; no program path -> TAXI.HI
+    good = files[hi]
+    for label, content in (("corrupt", good[:40] + bytes([good[40] ^ 1]) + good[41:]),
+                           ("short", good[:100]), ("long", good + b"\0"),
+                           ("bad name", good[:6] + b"t" + good[7:])):
+        f2 = {hi: content}
+        m = Machine(code, sym, "", f2)
+        boot(m)
+        lines = hi_lines(m, data)
+        if lines[0].rstrip() != "  1. ANNA      $  400       8" or f2[hi] != content:
+            fails.append(f"{label} file: not ignored ({lines[0]!r})")
+    m = Machine(code, sym, "", {}, prog_path=None)
+    boot(m)
+    if m.dos_log[:1] != [(0x3D, "TAXI.HI", "not found")]:
+        fails.append(f"no program path: {m.dos_log[:1]}")
+    print(f"  corrupt / short / long / bad name files ignored, without program path: "
+          f"{m.dos_log[:1]}")
+    print(f"  {'OK' if not fails else 'FAILED: ' + '; '.join(fails)}")
+    return not fails
+
+
+def long_scenario(code, sym, data, shots):
+    """--long: endurance run. 15 minutes of game time (108,000 timer ticks)
+    over several shifts with the whole cycle: title (I / M toggles), shift
+    with traffic, random driving and teleport rides, evaluation, name entry,
+    highscore file (also a write-protected spell), ESC aborts, back to the
+    title; finally ESC to DOS. Byte-exact viewport checks are sampled (every
+    20th frame), the frame-to-frame traffic rules are off. Checked: no hang
+    (every screen is left, frames keep coming), SP at every frame, a checksum
+    of the code and the constants before and after, invariants every few
+    seconds (taxi on the map and not inside a wall, pools, patience, state,
+    account), the highscore file after every shift, and at the end speaker
+    off, all vectors restored, memory freed, no open file."""
+    import time
+    t_start = time.time()
+    print("[long] 15 minutes of game time, several shifts")
+    s, fails = sym, []
+    files = {}
+    hi = PROG_PATH.rsplit("\\", 1)[0] + "\\TAXI.HI"
+    m = Machine(code, sym, "", files)
+    c = Checker(m, data)
+    c.every, c.rules = 20, False
+    boot(m)
+
+    def csum():
+        a = PSP * 16 + 0x100
+        code_b = bytes(m.mu.mem_read(a, s["data_start"] - 0x100))
+        const_b = bytes(m.mu.mem_read(PSP * 16 + s["const_start"], s["const_end"] - s["const_start"]))
+        return zlib.crc32(code_b), zlib.crc32(const_b)
+    sums0 = csum()
+    total = 108000
+    t0 = m.now()
+    rng = random.Random("long")
+    combos = [("up",)] * 4 + [("up", "left"), ("up", "right"), ("up", "left", "ctrl"),
+                              ("up", "right", "ctrl"), ("down",), (), ("up", "h")]
+    inv_ok = {"checks": 0}
+    shifts, names_done, aborted, ends = 0, 0, 0, 0
+    last_frames, max_money = 0, 0
+
+    def invariants(tag):
+        inv_ok["checks"] += 1
+        x, y = m.r16("pos_x"), m.r16("pos_y")
+        if not (0 <= x < s["WORLD_W"] and 0 <= y < s["WORLD_H"]):
+            fails.append(f"{tag}: taxi off the map ({x}, {y})")
+        if m.r8("g_state") > 4 or m.r8("patience") > 100:
+            fails.append(f"{tag}: state {m.r8('g_state')} patience {m.r8('patience')}")
+        if m.s16("account") < 0 or m.r16("shift_left") > s["SHIFT_SECS"]:
+            fails.append(f"{tag}: account / clock")
+        car, ped, part = m.pools()
+        if sum(car["on"]) > s["NCAR"] or sum(ped["on"]) > s["NPED"]:
+            fails.append(f"{tag}: pools")
+        if c.overlap():
+            fails.append(f"{tag}: taxi inside a wall")
+        if m.sp_bad:
+            fails.append(f"{tag}: SP off in {m.sp_bad} frames")
+
+    def check_file(tag):
+        ok, ent = hi_parse(files.get(hi, b""))
+        if files.get(hi) is not None and (not ok or [e[1] for e in ent] != sorted((e[1] for e in ent), reverse=True)):
+            fails.append(f"{tag}: highscore file invalid")
+
+    while m.now() - t0 < total and not fails:
+        shifts += 1
+        kind = shifts % 4                       # 1: full, 2: ESC, 3: full, 0: full, write-protected
+        secs = min(150, (total - (m.now() - t0)) // 120 + 2)
+        m.write_protect = kind == 0
+        start_shift(m, "space" if shifts & 1 else "enter")
+        m.sync()
+        m.w16("shift_left", secs)
+        if shifts == 2:
+            m.tap("i")
+        t_shift = m.now()
+        n = 0
+        while m.r8("shift_left") or m.r16("shift_left"):
+            if m.exited or m.now() - t_shift > 150 * 120 + 2400:
+                fails.append(f"shift {shifts}: does not end")
+                break
+            if kind == 2 and m.now() - t_shift > 40 * 120:
+                m.tap("esc")
+                aborted += 1
+                break
+            keys = rng.choice(combos)
+            m.press(*keys)
+            m.ticks(rng.randint(10, 90))
+            m.release(*keys)
+            n += 1
+            if n % 25 == 0:
+                m.sync()
+                invariants(f"shift {shifts}")
+                if len(m.frames) == last_frames:
+                    fails.append(f"shift {shifts}: no frames")
+                last_frames = len(m.frames)
+            if n % 60 == 0 and kind != 2:       # a teleport ride for fares and evaluation
+                m.traffic(False)
+                quick_ride(m, c, n // 60 + shifts)
+                m.traffic(True)
+            if n % 90 == 0:
+                m.tap("m")
+        wait_event(m, "shift_end")
+        ends += 1
+        m.ticks(100)
+        ev_names = sum(1 for e in m.events if e[0] == "name_entry")
+        if ev_names > names_done:
+            names_done = ev_names
+            type_name(m, rng.choice(["LONG", "TEST1", "ZZ9", "A"]))
+            m.tap("enter")
+            m.ticks(30)
+        m.tap("enter")
+        wait_event(m, "title_screen")
+        m.ticks(20)
+        if kind == 0:
+            m.write_protect = False
+        check_file(f"after shift {shifts}")
+        if shifts == 3:
+            m.tap("i")
+        invariants_ok = not m.sp_bad
+        if not invariants_ok:
+            fails.append(f"after shift {shifts}: SP")
+    game_ticks = m.now() - t0
+    sums1 = csum()
+    if sums0 != sums1:
+        fails.append(f"code / constants changed: {sums0} -> {sums1}")
+    if not leave(m) or m.exit_code != 0:
+        fails.append(f"exit: {m.exit_code}")
+    if m.port61 & 3:
+        fails.append("speaker still on")
+    if any(v != (STUB, 0) for v in m.vec.values()) or m.freed != [CACHE] or m.handles or m.sp_bad:
+        fails.append(f"exit state: vectors {m.vec}, freed {m.freed}, files {m.handles}, sp {m.sp_bad}")
+    if c.worst or c.overlaps:
+        fails.append(f"viewport mismatch {c.worst} / overlaps {c.overlaps}")
+    ok_h, ent = hi_parse(files.get(hi, b""))
+    secs = time.time() - t_start
+    print(f"  {game_ticks} ticks ({game_ticks / 7200:.1f} min game time), {shifts} shifts "
+          f"({ends} evaluations, {aborted} aborted, {names_done} names entered), {len(m.frames)} frames, "
+          f"{c.checked} byte-exact checks of {c.blits} blits, {inv_ok['checks']} invariant checks")
+    print(f"  highscore file valid {ok_h}, best {ent[0] if ent else None}; code CRC {sums0[0]:08x}, "
+          f"constants CRC {sums0[1]:08x} unchanged {sums0 == sums1}; runtime {secs:.0f} s")
+    print(f"  {'OK' if not fails else 'FAILED: ' + '; '.join(fails[:6])}")
+    return not fails
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--shots", help="directory for PNG screenshots")
+    ap.add_argument("--long", action="store_true",
+                    help="endurance run: 15 minutes of game time over several shifts (slow)")
     args = ap.parse_args()
     if args.shots:
         os.makedirs(args.shots, exist_ok=True)
@@ -1753,9 +2573,17 @@ def main():
         print("warning: build/TAXI.COM differs from the test build - run ./build.sh")
     data = load_inc("city.inc", "sprites.inc")
 
-    ok = scenario(code, sym, data, "", args.shots, "default")
+    if args.long:
+        ok = long_scenario(code, sym, data, args.shots)
+        print("ALL OK" if ok else "FAILURES")
+        sys.exit(0 if ok else 1)
+    ok = lz4_scenario()
+    ok = startup_scenario(code, sym, data) and ok
+    ok = options_scenario(code, sym, data) and ok
+    ok = scenario(code, sym, data, "", args.shots, "default") and ok
     ok = traffic_scenario(code, sym, data, args.shots) and ok
     ok = sound_scenario(code, sym, data) and ok
+    ok = shift_scenario(code, sym, data, args.shots) and ok
     print("ALL OK" if ok else "FAILURES")
     sys.exit(0 if ok else 1)
 

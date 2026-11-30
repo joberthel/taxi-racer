@@ -30,12 +30,23 @@
 ;  - Sound: PC speaker (PIT channel 2) driven from the 120 Hz ISR, an SFX
 ;    layer with priorities over a music layer (priority 1), note tables
 ;    (divisor, ticks, sweep) of 300..2000 Hz; M mutes, P pauses
-;  - ESC: clean exit (speaker, PIT, vectors, video mode, BDA keyboard state)
+;  - Title screen (packed 1-bpp picture unpacked straight into VRAM) with the
+;    highscore list; a shift lasts SHIFT_SECS of game time (clock in the HUD),
+;    then an evaluation screen and, for a top-10 result, name entry; the list
+;    is kept in TAXI.HI next to the program (INT 21h, own INT 24h handler)
+;  - City and sprite tables are LZ4 packed in the .COM and unpacked in place
+;    at startup (src/lz4.asm, tools/lz4pack.py)
+;  - Command line: /INV (or -INV) starts with inverted LCD polarity
+;  - ESC ends the shift (evaluation) or, on the title screen, quits cleanly
+;    (speaker, PIT, vectors, video mode, BDA keyboard state, memory)
 ; =============================================================================
 
         CPU 8086
         BITS 16
         ORG 100h
+
+%include "packed.inc"                   ; packed tables: constants, sizes, layout
+%include "title.inc"                    ; packed title picture: sizes
 
 ; --- Constants ----------------------------------------------------------------
 PIT_DIVISOR     equ 9943                ; 1,193,182 / 9943 = 120.00 Hz
@@ -193,11 +204,16 @@ PART_DEBRIS     equ 3
   %error "NPART must be a power of 2, NBOB even"
 %endif
 
-; Graphics segment (allocated): tile cache ring, pre-shifted taxi, then the
-; pre-shifted traffic sprites as (keep, ink) pairs
+; Graphics segment (allocated): tile cache ring, pre-shifted taxi, the
+; pre-shifted traffic sprites as (keep, ink) pairs, then the packed title
+; picture (copied there at startup, unpacked into VRAM for every screen)
 TAXI_GFX_OFF    equ CACHE_BYTES
 AI_GFX_OFF      equ TAXI_GFX_OFF + SPR_ANGLES * SPR_SHIFTS * SPR_FRAME
-GFX_PARAS       equ (AI_GFX_OFF + AI_GFX_BYTES + 15) / 16
+TITLE_GFX_OFF   equ AI_GFX_OFF + AI_GFX_BYTES
+GFX_PARAS       equ (TITLE_GFX_OFF + TITLE_CSIZE + 15) / 16
+%if TITLE_SIZE != 8192 + 8000 || PACK_SIZE < TITLE_CSIZE + PACK_CSIZE + 2
+  %error "packed data: unexpected sizes"
+%endif
 BOB_SAVE_BYTES  equ NCAR * CAR_SAVE + NPED * PED_SAVE + NPART * PART_SAVE
 
 ; HUD arrow position (bytes / scanlines)
@@ -269,6 +285,31 @@ SC_PGDN         equ 51h                 ; numpad 3: down-right
 ; HUD text layout (8x8 cells)
 HUD_COL         equ 60                  ; labels
 HUD_VAL         equ 72                  ; values
+CLOCK_COL       equ HUD_COL + 7         ; shift clock "mm:ss" in row 0
+
+; Shift, title / evaluation screens, highscores
+SHIFT_SECS      equ 300                 ; a shift: 5 minutes of game time
+KEY_DELAY       equ 90                  ; ticks keys are ignored after a shift
+PANEL_COL       equ 44                  ; text panel of the title picture:
+PANEL_W         equ 34                  ;   columns 44..77,
+PANEL_ROW       equ 8                   ;   rows 8..21
+HI_N            equ 10                  ; highscore entries
+HI_NAME         equ 8                   ; name characters (A-Z, 0-9)
+HI_ENT          equ HI_NAME + 4         ; entry: name, dw money, dw rides
+HI_HEAD         equ 6                   ; file: 'TXHI', version, count,
+HI_FILE         equ HI_HEAD + HI_N * HI_ENT + 2     ; entries, checksum (128)
+HI_VERSION      equ 1
+PATH_MAX        equ 80                  ; program path + "TAXI.HI"
+SC_BKSP         equ 0Eh
+SC_ENTER        equ 1Ch                 ; (also numpad Enter, E0 1C)
+FIELD_SIZE      equ 12                  ; HUD number field (see FIELD)
+NUM_FIELDS      equ 7
+%if HI_FILE != 128 || (HI_HEAD + HI_NAME) & 1
+  %error "highscore file layout"
+%endif
+%if SHIFT_SECS / 60 > 9 || SHIFT_SECS % 60
+  %error "shift length: whole minutes, at most 9 (title text)"
+%endif
 
 %define AT(row, col) (((row) << 8) | (col))
 
@@ -298,49 +339,57 @@ HUD_VAL         equ 72                  ; values
 ; =============================================================================
 start:
         cld
+        ; --- Enough memory for the whole segment? (PSP:02h = first segment
+        ; beyond our block; DOS may give a .COM less than 64 KB) ---
+        mov  ax, [2]
+        mov  bx, cs
+        sub  ax, bx                     ; paragraphs we own
+        mov  bx, prog_end + 15
+        mov  cl, 4
+        shr  bx, cl                     ; paragraphs we need
+        cmp  ax, bx
+        jb   mem_error
 
-        ; --- Zero BSS (excluding stack); SP is still at segment end ---
-        mov  di, bss_start
-        mov  cx, stack_bottom - bss_start
-        xor  al, al
-        rep  stosb
-
-        ; --- Move stack to our own word-aligned area ---
+        ; --- Own stack: above the unpacked tables and the in-place window ---
         cli
         mov  sp, stack_top
         sti
 
+        call parse_args                 ; /INV; bad option: usage and exit
+
         ; --- Shrink memory block to program size (ES = PSP) ---
         mov  ah, 4Ah
-        mov  bx, prog_end + 15          ; offset from PSP start
+        mov  bx, prog_end + 15
         mov  cl, 4
-        shr  bx, cl                     ; -> paragraphs
+        shr  bx, cl
         int  21h
         jc   mem_error
 
-        ; --- Allocate the graphics segment (tile cache + sprites) ---
+        ; --- Allocate the graphics segment (tile cache, sprites, title) ---
         mov  ah, 48h
         mov  bx, GFX_PARAS
         int  21h
         jc   mem_error
         mov  [cache_seg], ax
 
+        call unpack_data                ; tables in place, title -> graphics segment
+
+        ; --- Zero BSS (excluding the stack) ---
+        mov  di, bss_start
+        mov  cx, stack_bottom - bss_start
+        xor  al, al
+        rep  stosb
+
         call build_row_lut
         call build_cache_row
         call build_taxi_gfx
         call build_ai_gfx
-
-        mov  word [pos_x], START_X
-        mov  word [pos_y], START_Y
-        call get_heading
-        mov  byte [modes_dirty], 1
-        mov  byte [arrow_shown], 0FFh   ; force first arrow draw
-        mov  byte [pat_shown], 0FFh     ; ... and patience bar (with frame)
         mov  word [lfsr], 0ACE1h
-        call init_overlays
-        call init_passengers
-        mov  byte [force_full], 1
-
+        cmp  byte [opt_inv], 0
+        je   .ninv
+        mov  byte [inv_mode], 1         ; /INV: like pressing I
+        call invert_gfx
+.ninv:
         ; --- Save video mode, set CGA mode 6 ---
         mov  ah, 0Fh
         int  10h
@@ -352,19 +401,15 @@ start:
         mov  al, 1Eh                    ; graphics | b/w | video on | 640 px
         out  dx, al
 
-        call draw_frame
-        call draw_static_text
-        call draw_minimap
+        call install_handlers           ; INT 08h, 09h, 23h, 24h
+        call hi_path_init
+        call hi_load
 
-        call install_handlers
-        mov  si, snd_jingle             ; start of the shift (music layer)
-        call snd_play
-
-        mov  ax, [tick_lo]
-        mov  [sim_tick], ax
-        mov  [frame_tick], ax
-        mov  [fps_tick], ax
-        mov  [g_last], ax
+; Title screen -> shift (main loop) -> evaluation -> title ...
+title:
+        call title_screen               ; CF = 1: ESC
+        jc   quit
+        call shift_init
 
 ; =============================================================================
 ;  Main loop
@@ -429,10 +474,14 @@ frame_start:                            ; (hook for the emulator test)
         call update_hud
 
         inc  word [fps_frames]
-        cmp  byte [key_hit + SC_ESC], 0  ; latched: short taps count too
-        je   main_loop
+        mov  al, [key_hit + SC_ESC]     ; latched: short taps count too
+        or   al, [shift_over]           ; shift clock ran out
+        jz   main_loop
 
-        call shutdown
+        call shift_end                  ; evaluation, name entry, TAXI.HI
+        jmp  title
+
+quit:   call shutdown
         mov  ax, 4C00h
         int  21h
 
@@ -444,10 +493,184 @@ mem_error:
         mov  ax, 4C01h
         int  21h
 
+; Command line (PSP:80h): /INV or -INV in any case -> opt_inv (inverted LCD
+; polarity, like the key I); /? -> usage, exit code 0; anything else ->
+; usage, exit code 1. Runs before memory, vectors or video are touched.
+parse_args:
+        mov  si, 81h
+        mov  dl, [80h]
+        xor  dh, dh
+        add  dx, si                     ; DX = end of the tail
+.ws:    call .next
+        jc   .r
+        test al, al
+        jz   .ws                        ; blanks between options
+        cmp  al, '/'
+        je   .opt
+        cmp  al, '-'
+        jne  .bad
+.opt:   call .next
+        cmp  al, '?'
+        je   .help
+        cmp  al, 'I'
+        jne  .bad
+        call .next
+        cmp  al, 'N'
+        jne  .bad
+        call .next
+        cmp  al, 'V'
+        jne  .bad
+        call .next                      ; then a blank or the end
+        jc   .inv
+        test al, al
+        jnz  .bad
+.inv:   mov  byte [opt_inv], 1
+        jmp  .ws
+.r:     ret
+.help:  call .next
+        jc   .h0
+        test al, al
+        jnz  .bad
+.h0:    mov  bx, 4C00h
+        jmp  .usage
+.bad:   mov  bx, 4C01h
+.usage: mov  dx, msg_usage
+        mov  ah, 09h
+        int  21h
+        mov  ax, bx
+        int  21h
+; next character -> AL (upper case; 0 = blank), CF = 1 at the end
+.next:  cmp  si, dx
+        jae  .end
+        lodsb
+        cmp  al, 13
+        je   .end
+        cmp  al, ' '
+        je   .blank
+        cmp  al, 9
+        je   .blank
+        cmp  al, 'a'
+        jb   .c
+        cmp  al, 'z'
+        ja   .c
+        sub  al, 'a' - 'A'
+.c:     clc
+        ret
+.blank: xor  al, al
+        clc
+        ret
+.end:   xor  al, al
+        stc
+        ret
+
+; Unpack the tables in place and park the packed title picture in the
+; graphics segment. The packed blocks lie at unpack_base (title, then
+; tables); the tables block is moved to the end of its output area plus
+; PACK_MARGIN (backwards: the areas overlap, the destination is higher) and
+; decoded forwards over itself; the margin (tools/lz4pack.py) keeps the
+; output from overtaking the unread input. -> ES = DS
+unpack_data:
+        mov  es, [cache_seg]
+        mov  si, title_lz4
+        mov  di, TITLE_GFX_OFF
+        mov  cx, TITLE_CSIZE
+        rep  movsb
+        push ds
+        pop  es
+        mov  si, tables_lz4 + PACK_CSIZE - 1
+        mov  di, unpack_base + PACK_SIZE + PACK_MARGIN - 1
+        mov  cx, PACK_CSIZE
+        std
+        rep  movsb
+        cld
+        mov  si, unpack_base + PACK_SIZE + PACK_MARGIN - PACK_CSIZE
+        mov  di, unpack_base
+        mov  cx, PACK_CSIZE
+        call lz4_unpack
+        mov  si, pack_relocs            ; pointers in the tables: + their address
+        mov  cx, PACK_NRELOC
+        jcxz .r
+.rl:    lodsw
+        mov  bx, ax
+        add  word [unpack_base + bx], unpack_base
+        loop .rl
+.r:     ret
+
+%include "lz4.asm"
+
+; New shift: shift state zeroed, taxi at the start, passengers placed, HUD
+; and minimap drawn, start jingle
+shift_init:
+        push ds
+        pop  es
+        mov  di, shift_bss
+        mov  cx, stack_bottom - shift_bss
+        xor  al, al
+        rep  stosb
+        mov  si, fld_account            ; HUD number fields: redraw all digits
+        mov  cx, NUM_FIELDS
+.f:     lea  di, [si + 4]
+        mov  ax, 0FFFFh
+        stosw
+        stosw
+        stosw
+        stosw
+        add  si, FIELD_SIZE
+        loop .f
+        mov  byte [mk_taxi], 0          ; minimap markers not drawn
+        mov  byte [mk_dest], 0
+
+        mov  word [pos_x], START_X
+        mov  word [pos_y], START_Y
+        call get_heading
+        mov  byte [modes_dirty], 1
+        mov  byte [arrow_shown], 0FFh   ; force first arrow draw
+        mov  byte [pat_shown], 0FFh     ; ... and patience bar (with frame)
+        mov  word [shift_left], SHIFT_SECS
+        mov  word [clock_shown], 0FFFFh
+        call init_overlays
+        call init_passengers
+        mov  byte [force_full], 1
+
+        call cls
+        call draw_frame
+        call draw_static_text
+        call draw_minimap
+        call clear_keys
+        mov  si, snd_jingle             ; start of the shift (music layer)
+        call snd_play
+
+        mov  ax, [tick_lo]
+        mov  [sim_tick], ax
+        mov  [frame_tick], ax
+        mov  [fps_tick], ax
+        mov  [g_last], ax
+        ret
+
+
 ; =============================================================================
 ;  Hardware takeover & exit
 ; =============================================================================
 install_handlers:
+        ; INT 23h (Ctrl-Break: ignored) and INT 24h (critical errors such as
+        ; a write-protected floppy: "fail" the DOS call instead of the
+        ; Abort/Retry/Ignore prompt, which could end the program with our
+        ; vectors still installed)
+        mov  ax, 3523h
+        int  21h
+        mov  [old_int23], bx
+        mov  [old_int23 + 2], es
+        mov  dx, isr_break
+        mov  ax, 2523h
+        int  21h
+        mov  ax, 3524h
+        int  21h
+        mov  [old_int24], bx
+        mov  [old_int24 + 2], es
+        mov  dx, isr_crit
+        mov  ax, 2524h
+        int  21h
+
         ; save & set INT 09h
         mov  ax, 3509h
         int  21h
@@ -510,6 +733,16 @@ shutdown:
         mov  ax, 2509h
         int  21h
         pop  ds
+        push ds
+        lds  dx, [old_int23]
+        mov  ax, 2523h
+        int  21h
+        pop  ds
+        push ds
+        lds  dx, [old_int24]
+        mov  ax, 2524h
+        int  21h
+        pop  ds
 
         ; BDA: clear Shift/Ctrl/Alt state, flush keyboard buffer
         mov  ax, BDA_SEG
@@ -526,7 +759,7 @@ shutdown:
         mov  al, [old_video_mode]
         int  10h
 
-        ; free tile cache
+        ; free the graphics segment (DOS frees the program block at exit)
         mov  es, [cache_seg]
         mov  ah, 49h
         int  21h
@@ -535,6 +768,15 @@ shutdown:
 ; =============================================================================
 ;  ISRs
 ; =============================================================================
+; INT 24h: critical error (drive not ready, write protected, ...) -> AL = 3
+; "fail": DOS returns an error (CF = 1) to the call, which we ignore.
+; INT 23h: Ctrl-Break / Ctrl-C -> ignored (our INT 09h handler never puts
+; keys into the BIOS buffer anyway).
+isr_crit:
+        mov  al, 3
+isr_break:
+        iret
+
         ALIGN 2
 isr_timer:
         push ax
@@ -2370,6 +2612,43 @@ draw_text:
         POPALL
         ret
 
+; Shift clock: AX = seconds left -> "mm:ss" at row 0, CLOCK_COL. ES = VRAM.
+draw_clock:
+        cmp  ax, 99 * 60 + 59
+        jbe  .m
+        mov  ax, 99 * 60 + 59           ; (test hook values: 2 digits only)
+.m:     mov  bl, 60
+        div  bl                         ; AL = minutes, AH = seconds
+        mov  dl, ah
+        aam                             ; AH = tens, AL = units (base 10)
+        mov  cx, ax
+        mov  al, dl
+        aam
+        mov  dx, AT(0, CLOCK_COL)
+        push ax
+        mov  al, ' '
+        test ch, ch
+        jz   .t
+        mov  al, ch
+        add  al, '0'
+.t:     call draw_glyph
+        inc  dl
+        mov  al, cl
+        add  al, '0'
+        call draw_glyph
+        inc  dl
+        mov  al, ':'
+        call draw_glyph
+        pop  cx
+        inc  dl
+        mov  al, ch
+        add  al, '0'
+        call draw_glyph
+        inc  dl
+        mov  al, cl
+        add  al, '0'
+        jmp  draw_glyph
+
 ; Draw HUD arrow AL (0..15) at ARW_XB / ARW_Y. ES = VRAM.
 draw_arrow:
         mov  ah, ARW_WB * ARW_H
@@ -2493,6 +2772,11 @@ update_hud:
         mov  dx, AT(10, HUD_COL)
         call draw_text
 .map:   call update_markers
+        mov  ax, [shift_left]           ; shift clock, once per second
+        cmp  ax, [clock_shown]
+        je   .sec
+        mov  [clock_shown], ax
+        call draw_clock
 
         ; once per second: FPS, blit time
 .sec:   mov  ax, [tick_lo]
@@ -2921,6 +3205,7 @@ penalty:
 ; runs off from the taxi's left side (door), then the search goes on.
 bail_out:
         call set_msg
+        inc  word [bailouts]
         mov  si, snd_bail               ; (outranks the crash of this frame)
         call snd_play
         mov  byte [g_state], ST_BAIL_OUT
@@ -2995,6 +3280,20 @@ game_update:
         jz   .ph
         inc  al
 .ph:    mov  [g_blink], al
+        ; shift clock (game time: frozen while paused); at 0 the main loop
+        ; ends the shift after this frame
+        mov  ax, [shift_acc]
+        add  ax, [g_dt]
+.sc:    cmp  ax, 120
+        jb   .sc2
+        sub  ax, 120
+        cmp  word [shift_left], 0
+        je   .sc
+        dec  word [shift_left]
+        jnz  .sc
+        mov  byte [shift_over], 1
+        jmp  .sc
+.sc2:   mov  [shift_acc], ax
         call crash_fx
         mov  al, [g_state]
         cmp  al, ST_WAVING
@@ -3122,8 +3421,13 @@ game_update:
         ; arrived: fare + tip (bonus)
         mov  ax, [bonus]
         add  ax, [fare]
-        add  [account], ax
-        inc  word [rides]
+        cmp  ax, [best_fare]
+        jbe  .pay
+        mov  [best_fare], ax
+.pay:   add  [account], ax
+        jnc  .acc
+        mov  word [account], 0FFFFh     ; (saturate)
+.acc:   inc  word [rides]
         mov  byte [g_state], ST_DROPOFF
         mov  word [g_timer], DROP_TICKS
         mov  word [name_ptr], str_none
@@ -5067,17 +5371,662 @@ update_markers:
         jmp  mk_update
 
 ; =============================================================================
+;  Screens: title, shift evaluation, name entry; highscore file
+; -----------------------------------------------------------------------------
+;  The title picture is unpacked from the graphics segment straight into
+;  VRAM; the highscore list or the evaluation goes into the empty panel on
+;  its right (8x8 game font, rows 8..21, columns 44..77), key hints into rows
+;  23..24. The menus wait with HLT for the next timer tick and read the
+;  latched key presses (key_hit) of the own keyboard handler.
+; =============================================================================
+
+; Clear both CGA banks
+cls:
+        mov  ax, VRAM_SEG
+        mov  es, ax
+        xor  di, di
+        mov  cx, 2000h
+        xor  ax, ax
+        rep  stosw
+        ret
+
+; Sleep until the next timer tick. Clobbers AX.
+wait_tick:
+        mov  ax, [tick_lo]
+.w:     sti
+        hlt
+        cmp  ax, [tick_lo]
+        je   .w
+        ret
+
+; Forget all latched key presses
+clear_keys:
+        push ds
+        pop  es
+        mov  di, key_hit
+        mov  cx, 64
+        xor  ax, ax
+        rep  stosw
+        ret
+
+; Ignore keys for KEY_DELAY ticks (keys still held or hammered while
+; driving must not skip a screen), then forget the latched presses
+key_delay:
+        mov  cx, KEY_DELAY
+.l:     call wait_tick
+        loop .l
+        jmp  clear_keys
+
+; Unpack the title picture into VRAM (16192 bytes: even lines, the bank
+; gap, odd lines). -> ES = VRAM
+draw_title:
+        mov  ax, VRAM_SEG
+        mov  es, ax
+        xor  di, di
+        mov  si, TITLE_GFX_OFF
+        mov  cx, TITLE_CSIZE
+        push ds
+        mov  ds, [cache_seg]
+        call lz4_unpack
+        pop  ds
+        ret
+
+; DX = position (DH = row, DL = column), SI = null-terminated text in the
+; game font (ASCII 32..95). ES = VRAM. -> DL after the text, SI after the null
+text_at:
+.l:     lodsb
+        test al, al
+        jz   .r
+        call draw_glyph
+        inc  dl
+        jmp  .l
+.r:     ret
+
+; Table: db row, column, 'TEXT', 0 ... db 0FFh (game font). ES = VRAM.
+draw_texts:
+.l:     lodsw                           ; AL = row, AH = column
+        cmp  al, 0FFh
+        je   .r
+        xchg al, ah
+        mov  dx, ax
+        call text_at
+        jmp  .l
+.r:     ret
+
+; DH = row, SI = null-terminated text -> centred in the panel. ES = VRAM.
+text_centre:
+        push si
+        mov  dl, PANEL_COL + PANEL_W / 2
+.n:     lodsb
+        test al, al
+        jz   .d
+        lodsb
+        dec  dl                         ; one column left per two characters
+        test al, al
+        jnz  .n
+.d:     pop  si
+        jmp  text_at
+
+; ES:DI = text, AX = value, CX = width -> right-aligned decimal number,
+; blank-padded, DI += CX. Clobbers AX, BX, CX, DX.
+put_num_w:
+        add  di, cx
+        push di
+        mov  bx, 10
+.d:     xor  dx, dx
+        div  bx
+        add  dl, '0'
+        dec  di
+        mov  [es:di], dl
+        dec  cx
+        test ax, ax
+        jnz  .d
+        test cx, cx
+        jle  .e                         ; (wider than the field)
+.p:     dec  di
+        mov  byte [es:di], ' '
+        loop .p
+.e:     pop  di
+        ret
+
+; --- Title ------------------------------------------------------------------
+; Picture, highscore list, keys. Enter / Space -> CF = 0 (start a shift),
+; ESC -> CF = 1 (quit). I and M toggle the LCD polarity and the sound as in
+; the game (state shown in row 24).
+title_screen:
+        call snd_stop
+        call draw_title
+        call draw_hiscores
+        mov  si, txt_title
+        call draw_texts
+        call clear_keys
+        mov  byte [modes_dirty], 1
+.l:     call title_modes
+        call wait_tick
+        mov  al, [key_hit + SC_ENTER]
+        or   al, [key_hit + SC_SPACE]
+        jnz  .go
+        cmp  byte [key_hit + SC_ESC], 0
+        je   .l
+        stc
+        ret
+.go:    clc
+        ret
+
+title_modes:
+        mov  bl, [inv_mode]
+        TOGGLE SC_I, inv_mode
+        cmp  bl, [inv_mode]
+        je   .m
+        call invert_gfx
+.m:     TOGGLE SC_M, snd_off
+        cmp  byte [modes_dirty], 0
+        je   .r
+        mov  byte [modes_dirty], 0
+        mov  ax, VRAM_SEG
+        mov  es, ax
+        mov  si, str_on_g
+        cmp  byte [inv_mode], 0
+        jne  .i
+        mov  si, str_off_g
+.i:     mov  dx, AT(24, 12)
+        call text_at
+        mov  si, str_on_g
+        cmp  byte [snd_off], 0
+        je   .s
+        mov  si, str_off_g
+.s:     mov  dx, AT(24, 26)
+        jmp  text_at
+.r:     ret
+
+; Highscore list in the panel: heading, column titles, HI_N lines, shift
+; length. ES = VRAM.
+draw_hiscores:
+        mov  dh, PANEL_ROW
+        mov  si, str_hi_title
+        call text_centre
+        mov  si, txt_hi_head
+        call draw_texts
+        xor  bx, bx
+.l:     push bx
+        call hi_line
+        mov  ax, VRAM_SEG
+        mov  es, ax
+        pop  bx
+        mov  dh, bl
+        add  dh, PANEL_ROW + 2
+        mov  dl, PANEL_COL + 3
+        mov  si, line_buf
+        call text_at
+        inc  bx
+        cmp  bx, HI_N
+        jb   .l
+        mov  dh, PANEL_ROW + 13
+        mov  si, str_shift_len
+        jmp  text_centre
+
+; BX = entry -> line_buf: marker ('>' = entered last), place, name, money,
+; rides. -> ES = DS
+hi_line:
+        push ds
+        pop  es
+        mov  di, line_buf
+        mov  al, ' '
+        mov  ah, bl
+        inc  ah
+        cmp  ah, [hi_last]
+        jne  .m
+        mov  al, '>'
+.m:     stosb
+        call hi_entry                   ; SI = entry
+        push si
+        mov  ax, bx
+        inc  ax
+        mov  cx, 2
+        call put_num_w
+        mov  ax, '. '
+        stosw
+        pop  si
+        mov  cx, HI_NAME
+        rep  movsb
+        mov  ax, '  '
+        stosw
+        mov  al, '$'
+        stosb
+        lodsw
+        push si
+        mov  cx, 5
+        call put_num_w
+        pop  si
+        lodsw
+        mov  cx, 8
+        call put_num_w
+        mov  byte [di], 0
+        ret
+
+; BX = entry index -> SI = its address in hi_file. Preserves the others.
+hi_entry:
+        push ax
+        mov  ax, bx
+        shl  ax, 1
+        shl  ax, 1                      ; * 4
+        mov  si, ax
+        shl  ax, 1                      ; * 8
+        add  si, ax                     ; * 12
+        add  si, hi_file + HI_HEAD
+        pop  ax
+        ret
+
+; --- Evaluation ---------------------------------------------------------------
+; Shift over (clock at 0) or ESC: earnings, rides, bail-outs, crashes, best
+; fare and a rating. A complete shift with a top-10 result asks for a name
+; and saves the list (an aborted one is not rated). Enter / Space / ESC
+; return to the title screen.
+shift_end:
+        call snd_stop
+        xor  al, al
+        xchg al, [key_hit + SC_ESC]
+        mov  [aborted], al
+        call draw_title
+        mov  dh, PANEL_ROW
+        mov  si, str_ev_end
+        cmp  byte [aborted], 0
+        je   .h
+        mov  si, str_ev_abort
+.h:     call text_centre
+        mov  bx, stat_tab               ; statistics, one per row
+        mov  dh, PANEL_ROW + 2
+.st:    push bx
+        push dx
+        push ds
+        pop  es
+        mov  di, line_buf
+        mov  si, [bx]
+        call put_str
+        mov  si, [bx + 2]
+        mov  ax, [si]
+        mov  cx, 5
+        call put_num_w
+        mov  byte [di], 0
+        mov  ax, VRAM_SEG
+        mov  es, ax
+        pop  dx
+        mov  dl, PANEL_COL + 3
+        mov  si, line_buf
+        call text_at
+        pop  bx
+        add  bx, 4
+        inc  dh
+        cmp  bx, stat_end
+        jb   .st
+        mov  si, str_no_rating          ; rating by the earnings
+        cmp  byte [aborted], 0
+        jne  .rt
+        mov  bx, rating_tab - 4
+        mov  ax, [account]
+.rl:    add  bx, 4
+        cmp  ax, [bx]
+        jb   .rl
+        mov  si, [bx + 2]
+.rt:    mov  dh, PANEL_ROW + 8
+        call text_centre
+        cmp  byte [aborted], 0
+        jne  .wait
+        mov  si, snd_end
+        call snd_play
+        call hi_rank                    ; BX = place, CF = 1: not in the list
+        jc   .wait
+        push bx
+        push ds
+        pop  es
+        mov  di, line_buf               ; "NEUER REKORD! PLATZ n"
+        mov  si, str_record
+        call put_str
+        mov  ax, bx
+        inc  ax
+        call put_num
+        mov  byte [di], 0
+        mov  ax, VRAM_SEG
+        mov  es, ax
+        mov  dh, PANEL_ROW + 10
+        mov  si, line_buf
+        call text_centre
+        mov  si, txt_name_keys
+        call draw_texts
+        call key_delay
+        call name_entry
+        pop  bx
+        call hi_insert
+        call hi_save
+.wait:  mov  ax, VRAM_SEG
+        mov  es, ax
+        mov  si, txt_continue
+        call draw_texts
+        call key_delay
+.k:     call wait_tick
+        mov  al, [key_hit + SC_ENTER]
+        or   al, [key_hit + SC_SPACE]
+        or   al, [key_hit + SC_ESC]
+        jz   .k
+        ret
+
+; Name entry: "NAME: " + name + blinking cursor. A-Z and 0-9 append (by
+; scancode, German layout: Z and Y swapped against US), Backspace deletes,
+; Enter or ESC confirms; an empty name becomes "FAHRER".
+name_entry:
+        push ds
+        pop  es
+        mov  di, name_buf
+        mov  cx, HI_NAME
+        mov  al, ' '
+        rep  stosb
+        mov  byte [name_len], 0
+.l:     call draw_name
+        call wait_tick
+        xor  al, al
+        xchg al, [key_hit + SC_ENTER]
+        or   al, [key_hit + SC_ESC]
+        jnz  .done
+        xor  al, al
+        xchg al, [key_hit + SC_BKSP]
+        test al, al
+        jz   .keys
+        mov  bl, [name_len]
+        test bl, bl
+        jz   .keys
+        dec  bx
+        mov  [name_len], bl
+        xor  bh, bh
+        mov  byte [name_buf + bx], ' '
+.keys:  mov  bx, 2                      ; scancodes 02h..32h
+.k:     xor  al, al
+        xchg al, [key_hit + bx]
+        test al, al
+        jz   .nk
+        mov  al, [sc_char + bx - 2]
+        test al, al
+        jz   .nk
+        mov  cl, [name_len]
+        cmp  cl, HI_NAME
+        jae  .nk
+        push bx
+        mov  bl, cl
+        xor  bh, bh
+        mov  [name_buf + bx], al
+        inc  byte [name_len]
+        pop  bx
+.nk:    inc  bx
+        cmp  bx, SC_CHAR_END
+        jb   .k
+        jmp  .l
+.done:  cmp  byte [name_len], 0
+        jne  .r
+        push ds
+        pop  es
+        mov  si, str_def_name
+        mov  di, name_buf
+        mov  cx, HI_NAME
+        rep  movsb
+.r:     mov  byte [name_len], HI_NAME   ; (no cursor any more)
+        jmp  draw_name
+
+draw_name:
+        mov  ax, VRAM_SEG
+        mov  es, ax
+        mov  dx, AT(PANEL_ROW + 11, PANEL_COL + 10)
+        mov  si, str_name
+        call text_at
+        xor  bx, bx
+.c:     mov  al, [name_buf + bx]
+        cmp  bl, [name_len]
+        jne  .g
+        test byte [tick_lo], BLINK_BIT  ; cursor blinks at 3.75 Hz
+        jz   .g
+        mov  al, '_'
+.g:     call draw_glyph
+        inc  dl
+        inc  bx
+        cmp  bx, HI_NAME
+        jb   .c
+        ret
+
+; --- Highscore list (hi_file: the file image, entries sorted by money) ---------
+; -> BX = place of [account] (0..HI_N-1; ties go below), CF = 1 if it does
+; not get in or nothing was earned
+hi_rank:
+        mov  ax, [account]
+        test ax, ax
+        jz   .no
+        xor  bx, bx
+        mov  si, hi_file + HI_HEAD + HI_NAME
+.l:     cmp  ax, [si]
+        ja   .in
+        add  si, HI_ENT
+        inc  bx
+        cmp  bx, HI_N
+        jb   .l
+.no:    stc
+        ret
+.in:    clc
+        ret
+
+; BX = place: the entries from there move down one (the last drops out),
+; the new one (name_buf, account, rides) goes in; hi_last = place + 1
+hi_insert:
+        mov  al, bl
+        inc  ax
+        mov  [hi_last], al
+        call hi_entry
+        mov  dx, si                     ; DX = the new entry
+        push ds
+        pop  es
+        mov  cx, hi_file + HI_HEAD + (HI_N - 1) * HI_ENT
+        sub  cx, dx                     ; bytes to move (0 for the last place)
+        mov  si, hi_file + HI_HEAD + (HI_N - 1) * HI_ENT - 1
+        mov  di, hi_file + HI_HEAD + HI_N * HI_ENT - 1
+        std
+        rep  movsb
+        cld
+        mov  di, dx
+        mov  si, name_buf
+        mov  cx, HI_NAME
+        rep  movsb
+        mov  ax, [account]
+        stosw
+        mov  ax, [rides]
+        stosw
+        ret
+
+; SI = file image -> AX = checksum of all words but the last (16-bit sum,
+; rotated left by one before each word), SI = the checksum word
+hi_sum:
+        xor  ax, ax
+        mov  cx, HI_FILE / 2 - 1
+.l:     rol  ax, 1
+        add  ax, [si]
+        add  si, 2
+        loop .l
+        ret
+
+; SI = file image -> CF = 1 if it is not a valid list: magic, version,
+; count, checksum, names of A-Z / 0-9 / blanks, money not increasing
+hi_valid:
+        cmp  word [si], 'TX'
+        jne  .bad
+        cmp  word [si + 2], 'HI'
+        jne  .bad
+        cmp  word [si + 4], HI_VERSION | (HI_N << 8)
+        jne  .bad
+        push si
+        call hi_sum
+        cmp  ax, [si]
+        pop  si
+        jne  .bad
+        lea  bx, [si + HI_HEAD]
+        mov  dx, 0FFFFh                 ; money of the entry above
+        mov  ch, HI_N
+.e:     mov  cl, HI_NAME
+.n:     mov  al, [bx]
+        inc  bx
+        cmp  al, ' '
+        je   .ok
+        cmp  al, '0'
+        jb   .bad
+        cmp  al, '9'
+        jbe  .ok
+        cmp  al, 'A'
+        jb   .bad
+        cmp  al, 'Z'
+        ja   .bad
+.ok:    dec  cl
+        jnz  .n
+        mov  ax, [bx]
+        cmp  ax, dx
+        ja   .bad
+        mov  dx, ax
+        add  bx, 4
+        dec  ch
+        jnz  .e
+        clc
+        ret
+.bad:   stc
+        ret
+
+; hi_path = directory of the program + "TAXI.HI". DOS 3+ appends the full
+; program path to the environment block (after the double null ending the
+; variables and a word count of 1). Without it, or if it is too long, the
+; file lives in the current directory.
+hi_path_init:
+        push ds
+        pop  es
+        mov  di, hi_path
+        mov  bx, di                     ; BX = where the file name goes
+        mov  ax, [2Ch]                  ; environment segment (PSP)
+        test ax, ax
+        jz   .name
+        push ds
+        mov  ds, ax
+        xor  si, si
+.var:   cmp  si, 7F00h                  ; (no end found)
+        jae  .none
+        lodsb
+        test al, al
+        jz   .end                       ; empty string: end of the variables
+.skip:  lodsb
+        test al, al
+        jnz  .skip
+        jmp  .var
+.end:   lodsw
+        cmp  ax, 1
+        jne  .none
+        mov  cx, PATH_MAX - 8           ; room for "TAXI.HI", 0
+.cp:    lodsb
+        test al, al
+        jz   .done
+        stosb
+        cmp  al, '\'
+        je   .sep
+        cmp  al, ':'
+        je   .sep
+        cmp  al, '/'
+        jne  .nx
+.sep:   mov  bx, di
+.nx:    loop .cp
+.none:  mov  bx, hi_path                ; (too long / not found)
+.done:  pop  ds
+.name:  mov  di, bx
+        mov  si, str_hi_name
+        mov  cx, 8
+        rep  movsb
+        ret
+
+; Defaults, then TAXI.HI if it can be read and is valid (missing, short,
+; long or corrupt files leave the defaults; nothing is written)
+hi_load:
+        push ds
+        pop  es
+        mov  si, hi_default
+        mov  di, hi_file
+        mov  cx, HI_FILE
+        rep  movsb
+        mov  dx, hi_path
+        mov  ax, 3D00h                  ; open, read only
+        int  21h
+        jc   .r
+        mov  bx, ax
+        mov  dx, hi_tmp
+        mov  cx, HI_FILE + 1            ; one more: a longer file is not ours
+        mov  ah, 3Fh
+        int  21h
+        mov  cx, ax                     ; bytes read (error code on CF = 1)
+        pushf
+        mov  ah, 3Eh
+        int  21h
+        popf
+        jc   .r
+        cmp  cx, HI_FILE
+        jne  .r
+        mov  si, hi_tmp
+        call hi_valid
+        jc   .r
+        push ds
+        pop  es
+        mov  si, hi_tmp
+        mov  di, hi_file
+        mov  cx, HI_FILE
+        rep  movsb
+.r:     ret
+
+; Write the list (checksum first). Every error is ignored: a write-protected
+; floppy (INT 24h answers "fail"), a read-only file; a full disk (short write
+; or failing close) deletes the incomplete file. The list stays in memory.
+hi_save:
+        mov  si, hi_file
+        call hi_sum
+        mov  [si], ax
+        mov  dx, hi_path
+        xor  cx, cx                     ; normal attributes
+        mov  ah, 3Ch                    ; create / truncate
+        int  21h
+        jc   .r
+        mov  bx, ax
+        mov  dx, hi_file
+        mov  cx, HI_FILE
+        mov  ah, 40h
+        int  21h
+        jc   .bad
+        cmp  ax, HI_FILE
+        jne  .bad                       ; disk full: short write
+        mov  ah, 3Eh
+        int  21h
+        jnc  .r
+        jmp  short .del                 ; close failed (flush): do not keep a bad file
+.bad:   mov  ah, 3Eh
+        int  21h
+.del:   mov  dx, hi_path                ; delete the incomplete file (it would be
+        mov  ah, 41h                    ; ignored at the next start anyway)
+        int  21h
+.r:     ret
+
+; =============================================================================
 ;  Data
 ; =============================================================================
+; --- Variables in the .COM image (set before the BSS is cleared, or by the
+; ISRs; the HUD field shadows and minimap markers are reset per shift) ---
         ALIGN 2
+data_start:
 old_int08       dd 0
 old_int09       dd 0
+old_int23       dd 0
+old_int24       dd 0
 tick_lo         dw 0
 tick_hi         dw 0
 pit_accum       dw 0
+cache_seg       dw 0                    ; graphics segment (allocated)
 
 kb_e0           db 0
 kb_skip         db 0
+opt_inv         db 0                    ; command line /INV
 
 fld_account:    FIELD 1, HUD_VAL, 5, 0
 fld_fare:       FIELD 2, HUD_VAL, 5, 0
@@ -5086,6 +6035,19 @@ fld_time:       FIELD 4, HUD_VAL, 5, 0
 fld_rides:      FIELD 5, HUD_VAL, 5, 0
 fld_fps:        FIELD 21, HUD_COL + 3, 3, 0
 fld_blit:       FIELD 21, HUD_COL + 11, 4, 1
+%if fld_blit - fld_account != (NUM_FIELDS - 1) * FIELD_SIZE
+  %error "HUD fields must be contiguous"
+%endif
+; Minimap markers: db drawn, pad, dw x, line, shape; shapes: db lines, dw
+; masks (bit 15 = left pixel)
+mk_taxi         db 0, 0
+                dw 0, 0, mk_shape_taxi
+mk_dest         db 0, 0
+                dw 0, 0, mk_shape_dest
+
+; --- Constants (checked against the binary by the endurance test) ---
+        ALIGN 2
+const_start:
 
 ; Position offsets (x, y) tried when a rotation would touch a wall
 nudges          db 0, 0,  0, -1,  0, 1,  -2, 0,  2, 0,  0, -2,  0, 2
@@ -5220,17 +6182,25 @@ str_hit2b       db ' BONUS/2', 0
         SWEEP 523, 440, 48
         SND_END
 
+; End of a complete shift (music layer): "Feierabend" fanfare
+        SOUND snd_end, PRIO_MUSIC
+        TONE 784, 8
+        TONE 659, 8
+        TONE 523, 8
+        REST 3
+        TONE 659, 8
+        TONE 784, 8
+        TONE 1047, 24
+        REST 4
+        TONE 988, 6
+        TONE 1047, 36
+        SND_END
+
 ; Traffic
 dirbit          db 2, 4, 8, 1           ; direction E, S, W, N -> attribute bit
 car_vh          dw 0400h, 0340h, 0480h  ; speed per type, 8.8 px per AI step
 car_vv          dw 0400h * ASPECT_Y / 256, 0340h * ASPECT_Y / 256, 0480h * ASPECT_Y / 256
 debris_v        db 2, -1,  -2, -1,  2, 1,  -2, 1        ; (vx, vy) per AI step
-; Minimap markers: db drawn, pad, dw x, line, shape; shapes: db lines, dw
-; masks (bit 15 = left pixel)
-mk_taxi         db 0, 0
-                dw 0, 0, mk_shape_taxi
-mk_dest         db 0, 0
-                dw 0, 0, mk_shape_dest
 mk_shape_taxi   db 3
                 dw 0F000h, 0F000h, 0F000h
 mk_shape_dest   db 5
@@ -5241,6 +6211,11 @@ bar_edge        db 0Fh
                 times PAT_WB - 1 db 0FFh
 
 msg_mem_error   db 'TAXI: Nicht genug Speicher.', 13, 10, '$'
+; Usage (DOS text mode, code page 437/850: 84h = ae)
+msg_usage       db 'TAXI RACER', 13, 10
+                db 'Aufruf: TAXI [/INV]', 13, 10
+                db '  /INV  mit invertierter LCD-Polarit', 84h, 't starten (wie Taste I)', 13, 10
+                db '  /?    diese Hilfe', 13, 10, '$'
 str_cap         db '15 ', 0
 str_off         db 'aus', 0
 str_on          db 'an ', 0
@@ -5248,7 +6223,7 @@ str_on          db 'an ', 0
 ; Right panel: rows 0-11 game (row 0 also the sound mode), 12-20 minimap
 ; (drawn by draw_minimap), 21-22 measurement and modes; rows 23-24 below the viewport: keys, hints
 static_text:
-        db 0,  HUD_COL, 'TAXI RACER', 0
+        db 0,  HUD_COL, 'Schicht', 0
         db 0,  HUD_COL + 13, 'Ton', 0
         db 1,  HUD_COL, 'Konto  $', 0
         db 2,  HUD_COL, 'Preis  $', 0
@@ -5265,17 +6240,160 @@ static_text:
         db 24, 2,  'Gast winkt: daneben anhalten. Ziel: im Rahmen halten. Crashs kosten.', 0
         db 0FFh
 
-%include "city.inc"
-%include "sprites.inc"
+; --- Title, evaluation and name entry texts (game font, upper case only;
+; '[' = Ä, '\' = Ö, ']' = Ü) ---
+%macro ROWTEXT 3                        ; row, column, text: padded to 76
+        db %1, %2
+%%s:    db %3
+        times 76 - ($ - %%s) db ' '
+        db 0
+%endmacro
+txt_title:
+        db 23, 2, 'ENTER/LEERTASTE: SCHICHT STARTEN       ESC: ZUR]CK ZU DOS', 0
+        db 24, 2, 'I: INVERS', 0
+        db 24, 16, 'M: TON', 0
+        db 24, 36, 'PFEILE: FAHREN   STRG: DRIFT   P: PAUSE', 0
+        db 0FFh
+str_on_g        db 'AN ', 0
+str_off_g       db 'AUS', 0
+str_hi_title    db 'BESTENLISTE', 0
+txt_hi_head     db PANEL_ROW + 1, 52, 'NAME', 0
+                db PANEL_ROW + 1, 63, 'KASSE', 0
+                db PANEL_ROW + 1, 69, 'FAHRTEN', 0
+                db 0FFh
+str_shift_len   db 'SCHICHT = ', '0' + SHIFT_SECS / 60, ' MINUTEN', 0
+str_ev_end      db 'SCHICHTENDE!', 0
+str_ev_abort    db 'SCHICHT ABGEBROCHEN', 0
+%macro STAT 3                           ; label, text, '$' or ' '
+%1:
+%%s:    db %2
+        times 19 - ($ - %%s) db ' '
+        db %3, 0
+%endmacro
+        STAT str_st_earn, 'EINNAHMEN', '$'
+        STAT str_st_rides, 'FAHRTEN', ' '
+        STAT str_st_bail, 'AUSGESTIEGEN', ' '
+        STAT str_st_crash, 'CRASHS', ' '
+        STAT str_st_best, 'BESTE FAHRT', '$'
+        ALIGN 2
+stat_tab        dw str_st_earn, account
+                dw str_st_rides, rides
+                dw str_st_bail, bailouts
+                dw str_st_crash, crashes
+                dw str_st_best, best_fare
+stat_end:
+rating_tab      dw 400, str_rt1         ; earnings >= -> rating
+                dw 250, str_rt2
+                dw 120, str_rt3
+                dw 40, str_rt4
+                dw 0, str_rt5
+str_rt1         db 'TAXI-K\NIG DER STADT!', 0
+str_rt2         db 'PROFI AM STEUER!', 0
+str_rt3         db 'SOLIDE SCHICHT.', 0
+str_rt4         db 'DA GEHT NOCH WAS.', 0
+str_rt5         db 'AB IN DIE FAHRSCHULE!', 0
+str_no_rating   db 'KEINE WERTUNG', 0
+str_record      db 'NEUER REKORD! PLATZ ', 0
+str_name        db 'NAME: ', 0
+str_def_name    db 'FAHRER  '
+txt_name_keys:  ROWTEXT 23, 2, 'A-Z 0-9: NAME   <-: L\SCHEN   ENTER: FERTIG'
+                db 0FFh
+txt_continue:   ROWTEXT 23, 2, 'ENTER/LEERTASTE: WEITER'
+                db 0FFh
+; Scancodes 02h..32h -> name character (0 = none), German keyboard layout
+sc_char         db '1234567890', 0, 0, 0, 0            ; 02-0B, (0C-0F)
+                db 'QWERTZUIOP', 0, 0, 0, 0            ; 10-19, (1A-1D)
+                db 'ASDFGHJKL', 0, 0, 0, 0, 0          ; 1E-26, (27-2B)
+                db 'YXCVBNM'                           ; 2C-32
+SC_CHAR_END     equ 2 + $ - sc_char
+%if SC_CHAR_END != 33h
+  %error "sc_char table"
+%endif
+
+; Offsets of the pointer words in the packed tables (tools/lz4pack.py)
+pack_relocs:    PACKED_RELOCS
+
+; Highscore file name and the default list (file image, checksum at save)
+str_hi_name     db 'TAXI.HI', 0
+%macro HI_DEF 3                         ; name, money, rides
+%%n:    db %1
+        times HI_NAME - ($ - %%n) db ' '
+        dw %2, %3
+%endmacro
+hi_default:
+        db 'TXHI', HI_VERSION, HI_N
+        HI_DEF 'ANNA', 400, 8
+        HI_DEF 'BERND', 320, 7
+        HI_DEF 'CARLA', 260, 6
+        HI_DEF 'DIETER', 200, 5
+        HI_DEF 'EMIL', 150, 4
+        HI_DEF 'FRIEDA', 110, 3
+        HI_DEF 'GUSTAV', 80, 2
+        HI_DEF 'HANNA', 50, 2
+        HI_DEF 'ILSE', 30, 1
+        HI_DEF 'JUPP', 15, 1
+        dw 0
+%if $ - hi_default != HI_FILE
+  %error "default highscore list"
+%endif
+const_end:
+
+; --- Packed data (overwritten at startup: the title block is copied to the
+; graphics segment, the tables are unpacked in place, see unpack_data) ---
+        ALIGN 2
+unpack_base:
+title_lz4:      incbin "title.lz4"
+tables_lz4:     incbin "tables.lz4"
+%if $ - title_lz4 != TITLE_CSIZE + PACK_CSIZE
+  %error "packed blocks out of date (run ./build.sh)"
+%endif
 
 ; =============================================================================
 ;  BSS (zeroed at startup; not part of the .COM file)
 ; =============================================================================
         ALIGN 2
 code_end:
-        ABSOLUTE code_end
+        ABSOLUTE unpack_base
+        PACKED_LAYOUT                   ; the unpacked city and sprite tables
+unpack_end:
+        ALIGNB 2
 bss_start:
-cache_seg       resw 1
+pack_slack      resb PACK_MARGIN        ; (end of the in-place unpack window)
+        ALIGNB 2
+; --- Persistent state (cleared once at startup) ---
+row_lut         resw 200                ; 400-byte row LUT
+cache_row       resw CACHE_LINES        ; line -> cache offset
+key_state       resb 128
+key_hit         resb 128                ; FFh = pressed since last read
+snd_sfx         resb L_SIZE             ; sound layers (see L_*)
+snd_mus         resb L_SIZE
+snd_cur         resw 1                  ; divisor on the speaker (0 = off)
+lfsr            resw 1
+hi_file         resb HI_FILE            ; highscore list (file image)
+hi_tmp          resb HI_FILE + 2        ; file read buffer
+hi_path         resb PATH_MAX           ; ...\TAXI.HI
+line_buf        resb 40                 ; screen text line
+name_buf        resb HI_NAME
+name_len        resb 1
+hi_last         resb 1                  ; place + 1 of the last entry (0 = none)
+aborted         resb 1                  ; shift ended with ESC
+snd_on          resb 1                  ; ISR: a layer plays or the speaker is on
+snd_off         resb 1                  ; M: muted
+old_video_mode  resb 1
+inv_mode        resb 1
+cap_off         resb 1
+bt_lines        resb 1                  ; (startup: sprite pre-shifting)
+bt_buf          resb SPR_BYTES
+        ALIGNB 2
+; --- Shift state (cleared at the start of every shift) ---
+shift_bss:
+shift_left      resw 1                  ; seconds of the shift left
+shift_acc       resw 1                  ; ticks towards the next second
+clock_shown     resw 1
+bailouts        resw 1                  ; statistics for the evaluation
+best_fare       resw 1
+shift_over      resb 1
+        ALIGNB 2
 pos_x           resw 1                  ; taxi position, world px (16.16)
 pos_xf          resw 1
 pos_y           resw 1
@@ -5337,9 +6455,6 @@ t0_tick         resw 1
 t0_count        resw 1
 blit_time       resw 1
 cache_peak      resw 1
-row_lut         resw 200                ; 400-byte row LUT
-key_state       resb 128
-key_hit         resb 128                ; FFh = pressed since last read
 numbuf          resb 8
 spr_save        resb SPR_H * SPR_BYTES  ; background under the taxi
 theta           resb 1                  ; heading 0..255 (0 = east, 64 = south)
@@ -5355,12 +6470,7 @@ force_full      resb 1
 shake           resb 1
 rumble          resb 1                  ; rumble amplitude, set per physics step
 rumble_ph       resb 1                  ; rumble direction, toggles per frame
-bt_lines        resb 1
-bt_buf          resb SPR_BYTES          ; pre-shift line buffer
-old_video_mode  resb 1
 cache_valid     resb 1
-cap_off         resb 1
-inv_mode        resb 1
 modes_dirty     resb 1
 vsync_ok        resb 1
 g_state         resb 1                  ; ST_*
@@ -5372,15 +6482,9 @@ arrow_shown     resb 1
 name_dirty      resb 1
 msg_dirty       resb 1
         ALIGNB 2
-snd_sfx         resb L_SIZE             ; sound layers (see L_*)
-snd_mus         resb L_SIZE
-snd_cur         resw 1                  ; divisor on the speaker (0 = off)
 msg_saved       resw 1                  ; status line under "PAUSE"
-snd_on          resb 1                  ; ISR: a layer plays or the speaker is on
-snd_off         resb 1                  ; M: muted
 paused          resb 1                  ; P: simulation frozen
         ALIGNB 2
-lfsr            resw 1
 g_slot          resw 1                  ; spot of the passenger getting in
 vis_n           resw 1
 vis_list        resw OV_WAIT            ; waiting passengers inside the viewport
@@ -5510,7 +6614,6 @@ bob_rect        resb 4 * NBOB           ;   image (0 = none), viewport rectangle
 bobp_vis        resb NBOB               ; ... previous frame
 bobp_img        resw NBOB
 bobp_rect       resb 4 * NBOB
-cache_row       resw CACHE_LINES        ; line -> cache offset
 bob_save        resb BOB_SAVE_BYTES     ; background under the sprite slots
         ALIGNB 2
 ; Overlay working set: ov_load copies a slot here, ov_store copies it back
