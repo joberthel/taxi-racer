@@ -56,13 +56,10 @@ print(f"RAM: program segment {seg} B (64 KB max), graphics segment {gfx} B, "
 assert seg <= 65536 and total <= 200 * 1024, "memory budget exceeded"
 EOF
 
-# Speaker test synthesizer (standalone utility)
-"$NASM" -f bin -w+all -w-reloc-abs-word -o build/SYNTH.COM src/synth.asm
-
 # Standalone 360 KB data floppy (for A: in 86Box/MartyPC)
 rm -f build/taxi360.img
 mformat -i build/taxi360.img -C -f 360 -v TAXI ::
-mcopy -i build/taxi360.img build/TAXI.COM build/SYNTH.COM ::
+mcopy -i build/taxi360.img build/TAXI.COM ::
 echo "build/taxi360.img created"
 
 # Optional: copy into an existing bootable DOS image
